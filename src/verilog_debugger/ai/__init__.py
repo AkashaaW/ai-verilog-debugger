@@ -11,9 +11,11 @@ from verilog_debugger.ai.models import (
     IdentifiedIssue,
 )
 from verilog_debugger.ai.gemini_client import GeminiClient
+from verilog_debugger.ai.generation import GeneratedTestProposal, TestGenerationAssistant
 
 __all__ = [
     "AIAnalysis", "AIClientError", "AIResponseValidationError", "Confidence",
     "CorrectionSuggestion", "DebuggingAssistant", "EvidenceReference",
     "IdentifiedIssue", "GeminiClient", "StructuredAIClient",
+    "GeneratedTestProposal", "TestGenerationAssistant",
 ]

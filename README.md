@@ -11,11 +11,11 @@ The assistant will help users compile Verilog source and testbench files, run si
 - Compile user-provided Verilog with Icarus Verilog and retain compiler output. The engine accepts one or more source files and an optional top-level module.
 - Run compiled simulations and collect their output and exit status.
 - Organize compilation and simulation diagnostics for review.
-- Support additional verification cases and repeat verification after edits.
+- Generate additional testbench proposals and re-run selected cases against proposed design changes.
 - Provide optional AI-assisted explanations and suggested corrections grounded in tool output.
 - Provide a user interface for submitting designs and reviewing results.
 
-Compilation, simulation, diagnostic analysis, and optional AI-assisted explanations are implemented. Automated verification workflows and the user interface remain planned work.
+Compilation, simulation, diagnostic analysis, verification workflows, and optional AI-assisted explanations are implemented. The user interface remains planned work.
 
 ## Architecture
 
@@ -26,8 +26,8 @@ The `src/verilog_debugger` package uses separate modules for the planned respons
 | `app.py` | Basic command-line entry point for the foundation. |
 | `engines/` | Icarus compilation and simulation runtime support. |
 | `diagnostics/` | Structured compiler and simulation evidence analysis. |
-| `verification/` | Future organization and execution of verification cases. |
-| `ai/` | Evidence-grounded assistant, validated response models, and isolated Gemini API adapter. |
+| `verification/` | Validated cases, isolated execution, evidence reports, and baseline/candidate comparison. |
+| `ai/` | Evidence-grounded diagnostic assistant, testbench proposal generation, validated response models, and isolated Gemini API adapter. |
 | `tests/` | Pytest tests for the Python project. |
 
 ## Requirements
@@ -293,6 +293,87 @@ Remove-Item Env:RUN_GEMINI_INTEGRATION_TESTS
 
 This live test makes one Gemini API request and may consume the project's available free-tier quota.
 
+## Automated test generation and re-verification
+
+The `verilog_debugger.verification` package accepts source text and structured test cases, writes each case to a new temporary workspace, compiles with the existing Icarus engine, and invokes `vvp` only after compilation succeeds. It preserves the engine results and diagnostic reports, including stdout, stderr, return codes, and timeout information. Temporary workspaces are removed after each case. Filenames are restricted to plain Verilog source filenames, and the caller's original files are never opened for writing.
+
+Each case records whether it is user-authored or AI-proposed. Expected lines and markers record whether they were provided by the user, proposed by AI, or explicitly approved by the user. AI-proposed expectations are not passed to diagnostic comparison, so successful execution with only AI-proposed expectations is reported as `completed_without_expectations`. Even a simulation that exits successfully is not considered a verified pass unless approved expectations are satisfied.
+
+```python
+from pathlib import Path
+
+from verilog_debugger.verification import (
+    ExpectationOrigin,
+    ExpectedOutcome,
+    SourceFile,
+    VerificationCase,
+    approve_expectations,
+    run_verification,
+)
+
+design = (
+    SourceFile("counter.v", Path("rtl/counter.v").read_text(encoding="utf-8")),
+)
+case = VerificationCase(
+    case_id="counter-reset",
+    name="Counter resets to zero",
+    testbench_sources=(
+        SourceFile("counter_tb.v", Path("tests/counter_tb.v").read_text(encoding="utf-8")),
+    ),
+    top_module="counter_tb",
+    expected=ExpectedOutcome(
+        origin=ExpectationOrigin.USER_PROVIDED,
+        lines=("RESET_PASS",),
+    ),
+)
+run = run_verification(design, (case,))
+for result in run.case_results:
+    print(result.case.name, result.outcome.value)
+    if result.compilation:
+        print("Compile:", result.compilation.returncode, result.compilation.stderr)
+    if result.simulation:
+        print("Simulation:", result.simulation.returncode, result.simulation.stdout)
+```
+
+The optional generation API uses the same provider-neutral `StructuredAIClient` and can be supplied a `GeminiClient`. It returns a validated but unexecuted proposal with intended behavior, assumptions, proposed outputs, and uncertainty. The proposal must still be reviewed and run through the verification runner:
+
+```python
+from verilog_debugger.ai import GeminiClient, TestGenerationAssistant
+
+generator = TestGenerationAssistant(GeminiClient.from_environment())
+proposal = generator.generate(design_sources=design, design_context="Synchronous active-high reset.")
+print(proposal.intended_behavior, proposal.assumptions, proposal.uncertainty)
+print(
+    "AI expected outputs are approved:",
+    proposal.case.expected is not None and proposal.case.expected.approved,
+)
+# After human review, opt in explicitly before using these expectations:
+reviewed_case = approve_expectations(proposal.case)
+proposal_run = run_verification(design, (reviewed_case,))
+```
+
+Re-verification runs the same cases independently against original and proposed source snapshots. It does not modify either caller-owned source. Comparisons only call an outcome an improvement or regression when approved expectations provide a basis; cases without approved expectations and invalid cases are marked not evaluable.
+
+```python
+from verilog_debugger.verification import reverify_designs
+
+comparison = reverify_designs(
+    original_sources=design,
+    proposed_sources=(SourceFile("counter.v", corrected_counter_text),),
+    cases=(case,),
+)
+for item in comparison.comparisons:
+    print(item.case_id, item.kind.value, item.reason)
+```
+
+Run the verification unit and Icarus integration tests with:
+
+```powershell
+python -m pytest tests/test_verification.py
+```
+
+The real-tool integration test is skipped when either `iverilog` or `vvp` is unavailable. AI generation tests use a mocked provider client and make no Gemini API requests.
+
 ## Development status
 
-This repository includes Python APIs for compilation, simulation, diagnostic analysis, and optional AI-assisted explanations. The diagnostic engine consumes structured engine results and does not execute tools or modify source designs. Automated test generation, re-verification workflows, and the user interface remain future work.
+This repository includes Python APIs for compilation, simulation, diagnostic analysis, automated verification and re-verification, and optional AI-assisted explanations and testbench proposals. The diagnostic engine consumes structured engine results and does not modify source designs. A user interface remains future work.
