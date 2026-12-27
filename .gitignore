@@ -221,3 +221,8 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Icarus Verilog and waveform output
+*.vvp
+*.vcd
+*.fst
