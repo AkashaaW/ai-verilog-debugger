@@ -1,6 +1,6 @@
 # AI-Powered Verilog Debugging and Verification Assistant
 
-A Python application for debugging and verifying Verilog HDL designs with Icarus Verilog. The project is being built in stages; the project foundation and compilation engine are in place.
+A Python application for debugging and verifying Verilog HDL designs with Icarus Verilog. It combines compiler and simulator evidence with optional AI explanations and suggested corrections.
 
 ## Objectives
 
@@ -12,10 +12,10 @@ The assistant will help users compile Verilog source and testbench files, run si
 - Run compiled simulations and collect their output and exit status.
 - Organize compilation and simulation diagnostics for review.
 - Support additional verification cases and repeat verification after edits.
-- Eventually provide AI-assisted explanations and suggested corrections grounded in tool output.
+- Provide optional AI-assisted explanations and suggested corrections grounded in tool output.
 - Provide a user interface for submitting designs and reviewing results.
 
-Compilation, simulation, and diagnostic analysis are implemented. Verification workflows and AI integration have not yet been implemented.
+Compilation, simulation, diagnostic analysis, and optional AI-assisted explanations are implemented. Automated verification workflows and the user interface remain planned work.
 
 ## Architecture
 
@@ -27,7 +27,7 @@ The `src/verilog_debugger` package uses separate modules for the planned respons
 | `engines/` | Icarus compilation and simulation runtime support. |
 | `diagnostics/` | Structured compiler and simulation evidence analysis. |
 | `verification/` | Future organization and execution of verification cases. |
-| `ai/` | Future AI integration; no agent is implemented in this stage. |
+| `ai/` | Evidence-grounded assistant, validated response models, and isolated Gemini API adapter. |
 | `tests/` | Pytest tests for the Python project. |
 
 ## Requirements
@@ -51,6 +51,8 @@ python -m pip install -r requirements.txt
 python -m pip install -e .
 ```
 
+The project runtime dependency is Google's official `google-genai` Python SDK. `requirements.txt` also includes pytest for development and testing.
+
 If PowerShell blocks activation due to the current execution policy, activate the environment in the current PowerShell process with:
 
 ```powershell
@@ -58,7 +60,7 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 .\.venv\Scripts\Activate.ps1
 ```
 
-Run the foundation entry point and tests:
+Run the application entry point and tests:
 
 ```powershell
 python -m verilog_debugger
@@ -216,6 +218,81 @@ Run the complete suite, including compiler and simulation diagnostic tests, with
 python -m pytest
 ```
 
+## AI debugging assistant
+
+The optional AI layer consumes the existing `DiagnosticReport` objects and only the Verilog source contents explicitly passed by the caller. It does not search the repository, open source paths, run Icarus, or modify files. A provider-neutral `StructuredAIClient` boundary keeps the assistant logic separate from the Gemini SDK adapter, which requests JSON using a response schema.
+
+AI results include an explanation, likely causes, proposed corrections with rationale, confidence and uncertainty, and references to supplied evidence. Each reference is checked against the original diagnostic text or source content before the result is returned. Corrections remain suggestions. The AI response schema fixes `verification_status` to `not_assessed_by_ai`; compilation and simulation outcomes remain owned by Icarus, VVP, and explicit testbench expectations.
+
+The official `google-genai` Python SDK is installed with the project dependencies. The default model is `gemini-3.5-flash-lite`, which Google lists as a stable model with standard inference available on the Free Tier. Free-tier access and quotas depend on Google AI Studio project eligibility and current limits; the integration does not require a paid-tier configuration. To configure the integration in PowerShell, set these variables in the terminal where the app will run. Keep the actual key private:
+
+```powershell
+$env:GEMINI_API_KEY = 'your-gemini-api-key-here'
+$env:GEMINI_MODEL = 'gemini-3.5-flash-lite'
+$env:VERILOG_DEBUGGER_AI_TIMEOUT_SECONDS = '30'
+```
+
+`.env.example` documents these settings and contains only placeholders. `.env` is ignored by Git. The application reads process environment variables directly and does not automatically load `.env` files.
+
+Example Python usage (assuming `compiler_report` and `simulation_report` were produced by the existing diagnostic APIs):
+
+```python
+from pathlib import Path
+
+from verilog_debugger.ai import DebuggingAssistant, GeminiClient
+
+client = GeminiClient.from_environment()
+assistant = DebuggingAssistant(client)
+analysis = assistant.analyze(
+    source_files={
+        Path("rtl/counter.v"): Path("rtl/counter.v").read_text(encoding="utf-8"),
+        Path("tb/counter_tb.v"): Path("tb/counter_tb.v").read_text(encoding="utf-8"),
+    },
+    compilation_report=compiler_report,
+    simulation_report=simulation_report,
+)
+
+print(analysis.summary)
+print("Verification status:", analysis.verification_status)
+for issue in analysis.issues:
+    print(issue.title, issue.explanation)
+    for suggestion in issue.suggested_corrections:
+        print("Suggestion:", suggestion.suggested_change)
+        print("Why:", suggestion.rationale)
+```
+
+The caller should pass only files relevant to the reported issue. Source contents and diagnostics are sent to the configured Gemini model for analysis. Google currently indicates that Gemini Free Tier data may be used to improve its products, so do not send confidential designs unless that handling is acceptable for your project. Free-tier availability is subject to Google project eligibility and quotas. Do not place API keys in source code, tests, issue descriptions, or committed files.
+
+Run AI unit tests with the complete suite or directly with:
+
+```powershell
+python -m pytest tests/test_ai_assistant.py
+```
+
+The mocked AI tests do not require an API key or a network connection. They cover structured response validation and provider authentication, quota, timeout, network, and malformed-response errors. A live integration test is skipped unless both `RUN_GEMINI_INTEGRATION_TESTS=1` and `GEMINI_API_KEY` are set. It uses `GEMINI_MODEL` when configured, or the documented default.
+
+To run the live test in PowerShell without echoing the API key, enter it as a secure prompt. The key is placed in the current process environment only for this test and then removed:
+
+```powershell
+$geminiKey = Read-Host -AsSecureString 'Gemini API key'
+$env:GEMINI_API_KEY = [System.Net.NetworkCredential]::new('', $geminiKey).Password
+$env:RUN_GEMINI_INTEGRATION_TESTS = '1'
+python -m pytest tests/test_ai_assistant.py -k live_gemini
+Remove-Item Env:GEMINI_API_KEY
+Remove-Item Env:RUN_GEMINI_INTEGRATION_TESTS
+Remove-Variable geminiKey
+```
+
+If `GEMINI_API_KEY` is already set in the current PowerShell session, run only:
+
+```powershell
+$env:RUN_GEMINI_INTEGRATION_TESTS = '1'
+python -m pytest tests/test_ai_assistant.py -k live_gemini
+Remove-Item Env:RUN_GEMINI_INTEGRATION_TESTS
+```
+
+This live test makes one Gemini API request and may consume the project's available free-tier quota.
+
 ## Development status
 
-This repository includes Python APIs for compilation, simulation, and diagnostic analysis. The diagnostic engine consumes the existing structured engine results and does not execute tools or modify source designs. Automated test generation and re-verification workflows and AI integration remain future work.
+This repository includes Python APIs for compilation, simulation, diagnostic analysis, and optional AI-assisted explanations. The diagnostic engine consumes structured engine results and does not execute tools or modify source designs. Automated test generation, re-verification workflows, and the user interface remain future work.
