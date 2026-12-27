@@ -15,7 +15,7 @@ The assistant will help users compile Verilog source and testbench files, run si
 - Eventually provide AI-assisted explanations and suggested corrections grounded in tool output.
 - Provide a user interface for submitting designs and reviewing results.
 
-The compilation engine is implemented. Simulation, diagnostic analysis, verification workflows, and AI integration have not yet been implemented.
+The compilation engine is implemented. Simulation execution, diagnostic analysis, verification workflows, and AI integration have not yet been implemented.
 
 ## Architecture
 
@@ -67,6 +67,55 @@ python -m pytest
 
 The editable install makes the `src` package importable in the virtual environment and installs the `verilog-debugger` command. The `src` layout is also configured for pytest.
 
+## Compilation engine
+
+The Python API compiles one or more Verilog source files with Icarus Verilog. It supports a selected top-level module, an optional `.vvp` output path, and a configurable timeout. It captures the command, standard output, standard error, return code, and elapsed time in a `CompilationResult`. Input errors, compiler failures, missing Icarus, timeouts, and process execution errors have distinct statuses and error categories.
+
+Icarus Verilog must be installed separately and `iverilog` must be available on `PATH`. In PowerShell, check the setup with:
+
+```powershell
+Get-Command iverilog
+iverilog -V
+```
+
+If `Get-Command` cannot find `iverilog`, add the Icarus `bin` directory to the Windows `PATH` and open a new terminal. The application does not hardcode an installation location. The compiler API accepts a `compiler` argument if a specific executable name or path is needed.
+
+Example Python usage:
+
+```python
+from pathlib import Path
+
+from verilog_debugger.engines import CompilationStatus, compile_verilog
+
+result = compile_verilog(
+    [Path("rtl/counter.v"), Path("rtl/counter_tb.v")],
+    top_module="counter_tb",
+    output_file=Path("counter_tb.vvp"),
+    timeout_seconds=30,
+)
+
+print("Command:", result.command)
+print("Status:", result.status.value)
+print("Return code:", result.returncode)
+print("Compiler output:", result.stdout)
+print("Compiler errors:", result.stderr)
+
+if result.status is CompilationStatus.SUCCEEDED:
+    print("Compiled artifact:", result.output_file)
+else:
+    print("Compilation issue:", result.error_category, result.message)
+```
+
+When `output_file` is omitted, the engine writes a `.vvp` file beside the first source file. Compilation only creates the simulation artifact; this engine does not run `vvp` or determine whether a design passes verification.
+
+Run compilation unit tests and real Icarus integration tests with:
+
+```powershell
+python -m pytest tests/test_compilation.py
+```
+
+The Icarus integration tests are skipped when `iverilog` is unavailable. Run the complete project test suite with `python -m pytest`.
+
 ## Development status
 
-This repository includes a Python API for compilation through `verilog_debugger.engines.compile_verilog`. It returns a `CompilationResult` with a status, command, output paths, process output, return code, and an explanatory message for input, tool, and timeout failures. The command-line entry point remains a foundation status message; simulation and automated verification are not implemented yet.
+This repository includes a Python API for compilation through `verilog_debugger.engines.compile_verilog`. It returns a `CompilationResult` with status, command, source paths, selected top module, output path, process output, return code, duration, and categorized errors. The command-line entry point remains a foundation status message; simulation execution and automated verification are not implemented yet.
