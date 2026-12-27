@@ -15,7 +15,7 @@ The assistant will help users compile Verilog source and testbench files, run si
 - Eventually provide AI-assisted explanations and suggested corrections grounded in tool output.
 - Provide a user interface for submitting designs and reviewing results.
 
-The compilation engine is implemented. Simulation execution, diagnostic analysis, verification workflows, and AI integration have not yet been implemented.
+Compilation and simulation engines are implemented. Diagnostic analysis, verification workflows, and AI integration have not yet been implemented.
 
 ## Architecture
 
@@ -24,7 +24,7 @@ The `src/verilog_debugger` package uses separate modules for the planned respons
 | Path | Responsibility |
 | --- | --- |
 | `app.py` | Basic command-line entry point for the foundation. |
-| `engines/` | Icarus compilation support and future simulation engine. |
+| `engines/` | Icarus compilation and simulation runtime support. |
 | `diagnostics/` | Future analysis of compiler and simulation evidence. |
 | `verification/` | Future organization and execution of verification cases. |
 | `ai/` | Future AI integration; no agent is implemented in this stage. |
@@ -37,7 +37,7 @@ The `src/verilog_debugger` package uses separate modules for the planned respons
 - GTKWave 3.3.48 is useful for viewing waveform files when waveform support is added.
 - Git for source control.
 
-Icarus Verilog and GTKWave are external applications; installing this Python package does not install or configure them. The compilation engine invokes `iverilog` and expects it to be available on `PATH` (or accepts a compiler executable path in its Python API). GTKWave is not used yet.
+Icarus Verilog and GTKWave are external applications; installing this Python package does not install or configure them. The engines invoke `iverilog` and `vvp` and expect them to be available on `PATH` (or accept executable names/paths in their Python APIs). GTKWave is not needed to compile or run simulations; it can inspect VCD files later.
 
 ## Windows setup (PowerShell)
 
@@ -106,7 +106,7 @@ else:
     print("Compilation issue:", result.error_category, result.message)
 ```
 
-When `output_file` is omitted, the engine writes a `.vvp` file beside the first source file. Compilation only creates the simulation artifact; this engine does not run `vvp` or determine whether a design passes verification.
+When `output_file` is omitted, the engine writes a `.vvp` file beside the first source file. Compilation only creates the simulation artifact; it does not determine whether a design passes verification.
 
 Run compilation unit tests and real Icarus integration tests with:
 
@@ -116,6 +116,59 @@ python -m pytest tests/test_compilation.py
 
 The Icarus integration tests are skipped when `iverilog` is unavailable. Run the complete project test suite with `python -m pytest`.
 
+## Simulation engine
+
+Run a compiled `.vvp` artifact with `verilog_debugger.engines.run_simulation`. The result records the command, stdout, stderr, return code, elapsed time, and a structured status. The runtime must be available as `vvp` on `PATH`.
+
+```python
+from pathlib import Path
+
+from verilog_debugger.engines import run_simulation
+
+result = run_simulation(
+    Path("counter_tb.vvp"),
+    timeout_seconds=60,
+)
+
+print("Command:", result.command)
+print("Status:", result.status.value)
+print("Return code:", result.returncode)
+print("Simulation output:", result.stdout)
+print("Simulation errors:", result.stderr)
+```
+
+To request a VCD check, the compiled testbench must include `$dumpfile` and `$dumpvars`. The engine runs the artifact and verifies that the expected file was created or changed during that run. A waveform path can be supplied explicitly; otherwise, `generate_waveform=True` expects a `.vcd` file with the same base name as the `.vvp` artifact in the working directory.
+
+```verilog
+initial begin
+    $dumpfile("counter_tb.vcd");
+    $dumpvars(0, counter_tb);
+end
+```
+
+```python
+result = run_simulation(
+    Path("counter_tb.vvp"),
+    generate_waveform=True,
+    waveform_file=Path("counter_tb.vcd"),
+)
+
+if result.waveform_generated:
+    print("Waveform:", result.generated_waveform_path)
+else:
+    print("Waveform issue:", result.message)
+```
+
+Set `working_directory` when the testbench writes relative data or waveform paths somewhere other than the current directory. Waveform generation is performed by the testbench system tasks; the engine does not rewrite compiled artifacts or require GTKWave.
+
+Run simulation unit and Icarus integration tests with:
+
+```powershell
+python -m pytest tests/test_simulation.py
+```
+
+The real integration tests skip when either executable is missing or when the `vvp -V` startup probe fails. Unit tests still cover simulation process errors in that case.
+
 ## Development status
 
-This repository includes a Python API for compilation through `verilog_debugger.engines.compile_verilog`. It returns a `CompilationResult` with status, command, source paths, selected top module, output path, process output, return code, duration, and categorized errors. The command-line entry point remains a foundation status message; simulation execution and automated verification are not implemented yet.
+This repository includes Python APIs for compilation through `verilog_debugger.engines.compile_verilog` and simulation through `verilog_debugger.engines.run_simulation`. Both return structured results with process evidence and categorized errors. Simulation and compilation are separate steps; automated verification workflows, diagnostics, and AI integration remain future work.
