@@ -15,7 +15,7 @@ The assistant will help users compile Verilog source and testbench files, run si
 - Eventually provide AI-assisted explanations and suggested corrections grounded in tool output.
 - Provide a user interface for submitting designs and reviewing results.
 
-Compilation and simulation engines are implemented. Diagnostic analysis, verification workflows, and AI integration have not yet been implemented.
+Compilation, simulation, and diagnostic analysis are implemented. Verification workflows and AI integration have not yet been implemented.
 
 ## Architecture
 
@@ -25,7 +25,7 @@ The `src/verilog_debugger` package uses separate modules for the planned respons
 | --- | --- |
 | `app.py` | Basic command-line entry point for the foundation. |
 | `engines/` | Icarus compilation and simulation runtime support. |
-| `diagnostics/` | Future analysis of compiler and simulation evidence. |
+| `diagnostics/` | Structured compiler and simulation evidence analysis. |
 | `verification/` | Future organization and execution of verification cases. |
 | `ai/` | Future AI integration; no agent is implemented in this stage. |
 | `tests/` | Pytest tests for the Python project. |
@@ -34,7 +34,7 @@ The `src/verilog_debugger` package uses separate modules for the planned respons
 
 - Python 3.13 (the project is developed with Python 3.13.7).
 - Icarus Verilog 12.0 for the planned compile and simulation features.
-- GTKWave 3.3.48 is useful for viewing waveform files when waveform support is added.
+- GTKWave 3.3.48 is useful for viewing generated VCD waveform files.
 - Git for source control.
 
 Icarus Verilog and GTKWave are external applications; installing this Python package does not install or configure them. The engines invoke `iverilog` and `vvp` and expect them to be available on `PATH` (or accept executable names/paths in their Python APIs). GTKWave is not needed to compile or run simulations; it can inspect VCD files later.
@@ -169,6 +169,53 @@ python -m pytest tests/test_simulation.py
 
 The real integration tests skip when either executable is missing or when the `vvp -V` startup probe fails. Unit tests still cover simulation process errors in that case.
 
+## Diagnostic engine
+
+The diagnostics package analyses the structured results from the compilation and simulation engines without changing their captured output. It returns immutable reports containing an overall status and one or more diagnostics. Each diagnostic includes severity, category, a summary, the original evidence, optional source location, and suggested next steps when the issue is recognizable.
+
+Compiler output is classified when patterns are known, including syntax errors, likely undefined identifiers, port connection errors, missing modules, invalid expressions, declaration conflicts, and warnings. Unrecognized compiler lines are retained and reported without being discarded. Source paths and line numbers are extracted when present.
+
+Simulation analysis distinguishes timeout, runtime/input failures, waveform failures, testbench failure markers, and assertion/fatal messages. A nonzero return code without a recognizable testbench failure is reported as a runtime failure; it is not automatically labelled an assertion.
+
+Output expectations are optional. Use expected markers for substring checks, or expected lines for exact ordered stdout comparison. Exact-line checks report missing and unexpected lines. If no expectations are supplied, stdout is preserved as evidence and is not judged.
+
+```python
+from verilog_debugger.diagnostics import (
+    analyze_compilation_result,
+    analyze_simulation_result,
+    combine_diagnostic_reports,
+)
+from verilog_debugger.engines import compile_verilog, run_simulation
+
+compilation = compile_verilog(["rtl/counter.v", "rtl/counter_tb.v"], top_module="counter_tb")
+compiler_report = analyze_compilation_result(compilation)
+
+simulation_report = None
+if compilation.succeeded:
+    simulation = run_simulation(compilation.output_file)
+    simulation_report = analyze_simulation_result(
+        simulation,
+        expected_markers=("TEST_PASS",),
+        expected_lines=("TEST_PASS",),
+    )
+
+report = (
+    combine_diagnostic_reports(compiler_report, simulation_report)
+    if simulation_report is not None
+    else compiler_report
+)
+print("Diagnostic status:", report.status.value)
+for diagnostic in report.diagnostics:
+    print(diagnostic.severity.value, diagnostic.category.value, diagnostic.summary)
+    print("Evidence:", diagnostic.evidence)
+```
+
+Run the complete suite, including compiler and simulation diagnostic tests, with:
+
+```powershell
+python -m pytest
+```
+
 ## Development status
 
-This repository includes Python APIs for compilation through `verilog_debugger.engines.compile_verilog` and simulation through `verilog_debugger.engines.run_simulation`. Both return structured results with process evidence and categorized errors. Simulation and compilation are separate steps; automated verification workflows, diagnostics, and AI integration remain future work.
+This repository includes Python APIs for compilation, simulation, and diagnostic analysis. The diagnostic engine consumes the existing structured engine results and does not execute tools or modify source designs. Automated test generation and re-verification workflows and AI integration remain future work.
