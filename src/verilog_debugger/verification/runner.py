@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -24,8 +25,10 @@ from verilog_debugger.verification.models import (
     SourceFile,
     VerificationCase,
     VerificationRun,
+    WaveformArtifact,
 )
 from verilog_debugger.verification.validation import validate_case, validate_sources
+from verilog_debugger.verification.waveforms import collect_waveforms
 
 
 def _write_sources(directory: Path, sources: tuple[SourceFile, ...]) -> tuple[Path, ...]:
@@ -45,11 +48,27 @@ def _case_result(
     simulation: SimulationResult | None = None,
     diagnostics: DiagnosticReport | None = None,
     errors: tuple[str, ...] = (),
+    waveforms: tuple[WaveformArtifact, ...] = (),
+    waveform_errors: tuple[str, ...] = (),
 ) -> CaseResult:
-    return CaseResult(case, outcome, compilation, simulation, diagnostics, errors)
+    return CaseResult(
+        case,
+        outcome,
+        compilation,
+        simulation,
+        diagnostics,
+        errors,
+        waveforms,
+        waveform_errors,
+    )
 
 
-def run_case(design_sources: tuple[SourceFile, ...], case: VerificationCase) -> CaseResult:
+def run_case(
+    design_sources: tuple[SourceFile, ...],
+    case: VerificationCase,
+    *,
+    progress_callback: Callable[[str], None] | None = None,
+) -> CaseResult:
     """Compile and, only after success, simulate one case in a fresh temp dir."""
     errors = validate_sources(design_sources, label="design") + validate_case(case)
     combined_names = [source.filename.casefold() for source in design_sources + case.testbench_sources if isinstance(source, SourceFile)]
@@ -63,12 +82,16 @@ def run_case(design_sources: tuple[SourceFile, ...], case: VerificationCase) -> 
             workspace = Path(temporary)
             paths = _write_sources(workspace, design_sources + case.testbench_sources)
             artifact = workspace / "simulation.vvp"
+            if progress_callback is not None:
+                progress_callback("compilation_started")
             compilation = compile_verilog(
                 paths,
                 output_file=artifact,
                 top_module=case.top_module,
                 timeout_seconds=case.timeout_seconds,
             )
+            if progress_callback is not None:
+                progress_callback("compilation_finished")
             compilation_report = analyze_compilation_result(compilation)
             if not compilation.succeeded:
                 return _case_result(
@@ -79,10 +102,18 @@ def run_case(design_sources: tuple[SourceFile, ...], case: VerificationCase) -> 
                     errors=((compilation.message,) if compilation.message else ()),
                 )
 
+            if progress_callback is not None:
+                progress_callback("simulation_started")
             simulation = run_simulation(
                 artifact,
                 timeout_seconds=case.timeout_seconds,
                 working_directory=workspace,
+            )
+            if progress_callback is not None:
+                progress_callback("simulation_finished")
+            waveforms, waveform_errors = collect_waveforms(
+                workspace,
+                process_output="\n".join((simulation.stdout, simulation.stderr)),
             )
             approved = case.expected if case.expected is not None and case.expected.approved else None
             simulation_report = analyze_simulation_result(
@@ -117,6 +148,8 @@ def run_case(design_sources: tuple[SourceFile, ...], case: VerificationCase) -> 
                 simulation=simulation,
                 diagnostics=report,
                 errors=sim_error,
+                waveforms=waveforms,
+                waveform_errors=waveform_errors,
             )
     except (OSError, ValueError) as exc:
         return _case_result(case, CaseOutcome.INVALID_CASE, errors=(f"Could not prepare case workspace: {exc}",))

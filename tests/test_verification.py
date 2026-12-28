@@ -105,6 +105,26 @@ def test_compilation_timeout_is_preserved_and_simulation_is_skipped(monkeypatch)
     assert not result.executed
 
 
+def test_runner_progress_events_show_compile_then_simulation(monkeypatch):
+    events = []
+    monkeypatch.setattr("verilog_debugger.verification.runner.compile_verilog", lambda paths, **kw: compile_result(kw["output_file"]))
+    monkeypatch.setattr("verilog_debugger.verification.runner.run_simulation", lambda artifact, **kw: simulation_result(artifact))
+
+    result = run_case(
+        (SourceFile("design.v", "module dut; endmodule"),),
+        make_case(),
+        progress_callback=events.append,
+    )
+
+    assert result.outcome is CaseOutcome.COMPLETED_WITHOUT_EXPECTATIONS
+    assert events == [
+        "compilation_started",
+        "compilation_finished",
+        "simulation_started",
+        "simulation_finished",
+    ]
+
+
 def test_successful_execution_without_expectations_is_not_a_verified_pass(monkeypatch):
     monkeypatch.setattr("verilog_debugger.verification.runner.compile_verilog", lambda paths, **kw: compile_result(kw["output_file"]))
     monkeypatch.setattr("verilog_debugger.verification.runner.run_simulation", lambda artifact, **kw: simulation_result(artifact, stdout="unjudged\n"))
