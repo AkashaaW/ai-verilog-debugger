@@ -4,22 +4,25 @@ A Python application for debugging and verifying Verilog HDL designs with Icarus
 
 ## Objectives
 
-The assistant will help users compile Verilog source and testbench files, run simulations, and understand the resulting evidence. Compiler diagnostics and testbench outcomes remain the authority for pass or fail. An AI assistant may explain diagnostic evidence and suggest changes, but it will not independently declare a design correct.
+LogicLens helps users compile Verilog source and testbench files, run simulations, and review the resulting evidence. Compiler diagnostics, simulator results, and testbench expectations determine pass or fail. AI explanations and suggestions do not independently determine correctness.
 
-## Planned features
+## Current capabilities
 
-- Compile user-provided Verilog with Icarus Verilog and retain compiler output. The engine accepts one or more source files and an optional top-level module.
-- Run compiled simulations and collect their output and exit status.
-- Organize compilation and simulation diagnostics for review.
-- Generate additional testbench proposals and re-run selected cases against proposed design changes.
-- Provide optional AI-assisted explanations and suggested corrections grounded in tool output.
-- Provide a user interface for submitting designs and reviewing results.
+- Compile one or more Verilog sources with Icarus Verilog and retain compiler evidence.
+- Run VVP simulations and collect output, status, and generated waveforms.
+- Analyze compiler and simulation diagnostics.
+- Run structured verification cases and compare original and proposed designs using the Python verification APIs.
+- Use the optional Gemini-backed Python assistant and testbench proposal APIs.
+- Use the LogicLens Streamlit interface for uploads, compilation, simulation/verification, diagnostics, and waveform downloads.
 
-Compilation, simulation, diagnostic analysis, verification workflows, and optional AI-assisted explanations are implemented. The user interface remains planned work.
+## Stage 3 roadmap
+
+- Connect the Gemini debugging assistant to the Streamlit diagnostics and results views.
+- Add Streamlit workflows for AI-proposed testbenches and design re-verification, keeping all pass/fail decisions grounded in executed compiler, simulator, and approved expectation evidence.
 
 ## Architecture
 
-The `src/verilog_debugger` package uses separate modules for the planned responsibilities:
+The `src/verilog_debugger` package uses separate modules for these responsibilities:
 
 | Path | Responsibility |
 | --- | --- |
@@ -28,12 +31,13 @@ The `src/verilog_debugger` package uses separate modules for the planned respons
 | `diagnostics/` | Structured compiler and simulation evidence analysis. |
 | `verification/` | Validated cases, isolated execution, evidence reports, and baseline/candidate comparison. |
 | `ai/` | Evidence-grounded diagnostic assistant, testbench proposal generation, validated response models, and isolated Gemini API adapter. |
+| `ui/` | Local Streamlit layout, safe upload conversion, and reusable result renderers. |
 | `tests/` | Pytest tests for the Python project. |
 
 ## Requirements
 
 - Python 3.13 (the project is developed with Python 3.13.7).
-- Icarus Verilog 12.0 for the planned compile and simulation features.
+- Icarus Verilog 12.0 for compilation and simulation.
 - GTKWave 3.3.48 is useful for viewing generated VCD waveform files.
 - Git for source control.
 
@@ -51,7 +55,7 @@ python -m pip install -r requirements.txt
 python -m pip install -e .
 ```
 
-The project runtime dependency is Google's official `google-genai` Python SDK. `requirements.txt` also includes pytest for development and testing.
+The project runtime dependencies are Google's official `google-genai` Python SDK and Streamlit. `requirements.txt` also includes pytest for development and testing.
 
 If PowerShell blocks activation due to the current execution policy, activate the environment in the current PowerShell process with:
 
@@ -68,6 +72,24 @@ python -m pytest
 ```
 
 The editable install makes the `src` package importable in the virtual environment and installs the `verilog-debugger` command. The `src` layout is also configured for pytest.
+
+## Streamlit user interface
+
+The local LogicLens Streamlit interface is launched from the repository root with:
+
+```powershell
+python -m streamlit run src/verilog_debugger/ui/streamlit_app.py --server.address 127.0.0.1
+```
+
+LogicLens uses a compact project sidebar, a centered upload workspace, and separate Run Results, Diagnostics, Verification, and AI Assistant views. The AI Assistant view is a reserved Stage 3 integration area. Upload one or more design HDL files separately from testbench/helper HDL files in Workspace. The design top-level module is an optional compile-only setting; the testbench top-level module is an independent simulation setting and has no assumed universal module name. For example, enter `tb_prng` for a testbench declared as `module tb_prng`.
+
+The supplied LogicLens logo is stored under `src/verilog_debugger/ui/assets/` and included as package data. The sidebar uses a lossless crop of transparent margins so the original logo keeps its proportions at a compact size. The supplied LogicLens favicon is also stored in the UI assets directory and is used for the browser tab; its transparent margins are trimmed without changing the mark's proportions.
+
+Compilation and simulation only run after their corresponding buttons are pressed. The UI calls the existing compiler and verification runner, shows stage progress, and separates compilation status, simulation status, and verification outcome. Simulation completion without supplied expected outputs is reported as not assessed, rather than as a verification pass. Gemini integration in the UI and UI-based test generation and re-verification are planned for Stage 3.
+
+VCD files produced during simulation are collected and validated before the temporary run workspace is removed. Valid waveforms remain attached to the result and can be downloaded from Run results. Missing or invalid waveform files are reported separately and do not change verification status.
+
+Uploads must be UTF-8 text with `.v`, `.sv`, `.vh`, or `.svh` extensions. The UI validates names as flat filenames and rejects empty files, duplicates, invalid encoding, and path components before passing contents to the backend.
 
 ## Compilation engine
 
@@ -376,4 +398,4 @@ The real-tool integration test is skipped when either `iverilog` or `vvp` is una
 
 ## Development status
 
-This repository includes Python APIs for compilation, simulation, diagnostic analysis, automated verification and re-verification, and optional AI-assisted explanations and testbench proposals. The diagnostic engine consumes structured engine results and does not modify source designs. A user interface remains future work.
+Compilation, simulation, diagnostics, automated verification and re-verification, and Gemini-backed AI assistance and testbench proposal APIs are implemented. The Streamlit UI supports uploads, compilation, testbench simulation/verification, diagnostic review, and VCD downloads. Gemini integration in the UI and UI-based automated test generation and re-verification are planned for Stage 3.

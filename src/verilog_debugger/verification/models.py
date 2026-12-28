@@ -46,6 +46,20 @@ class SourceFile:
 
 
 @dataclass(frozen=True)
+class WaveformArtifact:
+    """VCD content preserved after a verification workspace is removed."""
+
+    filename: str
+    content: bytes
+    valid: bool
+    error: str | None = None
+
+    @property
+    def size_bytes(self) -> int:
+        return len(self.content)
+
+
+@dataclass(frozen=True)
 class ExpectedOutcome:
     """Optional stdout checks and their explicit provenance."""
 
@@ -82,6 +96,8 @@ class CaseResult:
     simulation: SimulationResult | None = None
     diagnostics: DiagnosticReport | None = None
     errors: tuple[str, ...] = ()
+    waveforms: tuple[WaveformArtifact, ...] = ()
+    waveform_errors: tuple[str, ...] = ()
 
     @property
     def executed(self) -> bool:

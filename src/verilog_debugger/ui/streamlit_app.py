@@ -1,0 +1,536 @@
+"""Local Streamlit workspace for Verilog compilation and verification."""
+
+from __future__ import annotations
+
+from html import escape
+from pathlib import Path
+from shutil import which
+
+import streamlit as st
+
+from verilog_debugger.ui.controller import (
+    UploadValidationError,
+    compile_uploaded_sources,
+    uploaded_files_to_sources,
+    validate_upload_groups,
+    verify_uploaded_sources,
+)
+from verilog_debugger.ui.rendering import (
+    render_case_overview,
+    render_compilation_result,
+    render_diagnostic_report,
+    render_simulation_result,
+    render_source_summary,
+    render_upload_errors,
+    render_waveforms,
+)
+from verilog_debugger.ui.theme import APP_CSS
+from verilog_debugger.verification.models import CaseOutcome, SourceFile
+
+
+_NAV_ITEMS = (
+    ("⌂  Workspace", "Workspace"),
+    ("◷  Run Results", "Run Results"),
+    ("≡  Diagnostics", "Diagnostics"),
+    ("✓  Verification", "Verification"),
+    ("✧  AI Assistant", "AI Assistant"),
+)
+_LOGO_PATH = Path(__file__).parent / "assets" / "LogicLens-sidebar.png"
+_FAVICON_PATH = Path(__file__).parent / "assets" / "logicLensfavicon-trimmed.png"
+
+
+def _read_upload_group(
+    label: str,
+    *,
+    key: str,
+    help_text: str,
+) -> tuple[SourceFile, ...]:
+    """Convert one uploader's current selection and keep it in session state."""
+    uploaded = st.file_uploader(
+        label,
+        type=["v", "sv", "vh", "svh"],
+        accept_multiple_files=True,
+        key=f"{key}_uploader",
+        help=help_text,
+    )
+    try:
+        sources = uploaded_files_to_sources(uploaded)
+    except UploadValidationError as exc:
+        st.session_state[key] = ()
+        st.session_state[f"{key}_errors"] = exc.errors
+    else:
+        st.session_state[key] = sources
+        st.session_state[f"{key}_errors"] = ()
+    return st.session_state[key]
+
+
+def _update_progress(status, stage: str) -> None:
+    labels = {
+        "compilation_started": "Compiling with Icarus Verilog...",
+        "compilation_finished": "Compilation stage finished.",
+        "simulation_started": "Running the VVP simulation...",
+        "simulation_finished": "Simulation stage finished.",
+    }
+    status.update(label=labels.get(stage, stage), state="running", expanded=True)
+
+
+def _verification_snapshot(design_sources, testbench_sources, top_module, timeout, lines, markers):
+    return (design_sources, testbench_sources, top_module, timeout, lines, markers)
+
+
+def _render_case_result(result) -> None:
+    """Show outcome and retain the underlying tool evidence in one place."""
+    if result.outcome is CaseOutcome.EXPECTATIONS_SATISFIED:
+        st.success("Verification passed: the simulation completed and user-provided expectations matched.")
+    elif result.outcome is CaseOutcome.COMPLETED_WITHOUT_EXPECTATIONS:
+        st.warning("Simulation completed. Verification is not assessed because no expected output was supplied.")
+    elif result.outcome is CaseOutcome.EXPECTATIONS_FAILED:
+        st.error("Verification failed: actual simulation output did not match the supplied expectations.")
+    elif result.outcome is CaseOutcome.COMPILE_FAILED:
+        st.error("Compilation failed; simulation was not attempted.")
+    elif result.outcome is CaseOutcome.SIMULATION_FAILED:
+        st.error("Simulation failed or could not start. Compilation status is reported separately.")
+    else:
+        st.error("The verification inputs were invalid.")
+
+    if result.compilation is not None:
+        with st.expander("Compilation evidence", expanded=result.outcome is CaseOutcome.COMPILE_FAILED):
+            render_compilation_result(result.compilation)
+    if result.simulation is not None:
+        with st.expander("Simulation evidence", expanded=True):
+            render_simulation_result(result.simulation)
+            render_waveforms(result.waveforms, result.waveform_errors)
+    if result.diagnostics is not None:
+        with st.expander("Diagnostic report"):
+            render_diagnostic_report(result.diagnostics)
+    for error in result.errors:
+        st.error(error)
+
+
+def _render_sidebar() -> str:
+    """Render compact project navigation and current file inventory."""
+    with st.sidebar:
+        st.image(str(_LOGO_PATH), width=210)
+        st.markdown(
+            '<div class="brand-lockup"><small>VERILOG WORKSPACE</small></div>',
+            unsafe_allow_html=True,
+        )
+        project_name = st.session_state.get("ui_project_name", "Untitled design").strip() or "Untitled design"
+        selected_project = st.selectbox(
+            "Project",
+            (project_name,),
+            index=0,
+            key="ui_project_selector",
+            label_visibility="collapsed",
+        )
+        st.session_state["ui_project_name"] = selected_project
+        st.markdown('<div class="sidebar-section-label">NAVIGATION</div>', unsafe_allow_html=True)
+        selected_nav = st.radio(
+            "Project navigation",
+            tuple(label for label, _ in _NAV_ITEMS),
+            label_visibility="collapsed",
+            key="ui_page",
+        )
+        page = dict(_NAV_ITEMS)[selected_nav]
+
+        design_sources = st.session_state.get("design_sources", ())
+        testbench_sources = st.session_state.get("testbench_sources", ())
+        st.markdown('<div class="sidebar-section-label">PROJECT FILES</div>', unsafe_allow_html=True)
+        st.markdown('<div class="file-group-title">Design sources</div>', unsafe_allow_html=True)
+        if design_sources:
+            for source in design_sources:
+                st.markdown(
+                    f'<div class="file-row"><span class="file-type">{escape(source.filename.rsplit(".", 1)[-1].upper())}</span>'
+                    f'<code>{escape(source.filename)}</code></div>',
+                    unsafe_allow_html=True,
+                )
+        else:
+            st.markdown('<div class="file-empty">No design files</div>', unsafe_allow_html=True)
+        st.markdown('<div class="file-group-title file-group-spaced">Testbench & support</div>', unsafe_allow_html=True)
+        if testbench_sources:
+            for source in testbench_sources:
+                st.markdown(
+                    f'<div class="file-row"><span class="file-type file-type-muted">{escape(source.filename.rsplit(".", 1)[-1].upper())}</span>'
+                    f'<code>{escape(source.filename)}</code></div>',
+                    unsafe_allow_html=True,
+                )
+        else:
+            st.markdown('<div class="file-empty">No testbench files</div>', unsafe_allow_html=True)
+
+        st.markdown('<div class="sidebar-note">Local project<br/>Files stay in this session</div>', unsafe_allow_html=True)
+    return page
+
+
+def _render_header(page: str) -> tuple[bool, bool]:
+    """Render compact project context and tool readiness indicators."""
+    project = st.session_state.get("ui_project_name", "Untitled design").strip() or "Untitled design"
+    title_col, tool_col = st.columns([4, 2], vertical_alignment="center")
+    with title_col:
+        st.markdown(
+            f'<div class="top-project"><span class="top-project-label">PROJECT</span>'
+            f'<strong>{escape(project)}</strong><span class="top-page">/ {escape(page)}</span></div>',
+            unsafe_allow_html=True,
+        )
+    with tool_col:
+        compiler_ready = which("iverilog") is not None
+        runtime_ready = which("vvp") is not None
+        st.markdown(
+            '<div class="tool-statuses">'
+            f'<span class="tool-status {"ready" if compiler_ready else "missing"}"><i></i>Icarus</span>'
+            f'<span class="tool-status {"ready" if runtime_ready else "missing"}"><i></i>VVP</span>'
+            '</div>',
+            unsafe_allow_html=True,
+        )
+    return False, False
+
+
+def _render_workspace() -> tuple[tuple[SourceFile, ...], tuple[SourceFile, ...], tuple[str, ...], bool, bool]:
+    """Render the welcoming, centered upload and action composer."""
+    st.markdown('<div class="welcome-block"><h1>Welcome to LogicLens</h1>'
+                '<p>Compile Verilog designs, run testbenches, and review evidence-backed results in one workspace.</p></div>',
+                unsafe_allow_html=True)
+
+    with st.container(border=True):
+        st.markdown('<div class="composer-title">Add your HDL files</div>', unsafe_allow_html=True)
+        st.markdown('<div class="composer-subtitle">Keep design sources separate from testbench and support files.</div>', unsafe_allow_html=True)
+        design_col, testbench_col = st.columns(2, gap="medium")
+        with design_col:
+            st.markdown('<div class="upload-kind"><span class="upload-kind-badge">RTL</span>'
+                        '<span><strong>Design files</strong><small>Verilog and SystemVerilog modules</small></span></div>',
+                        unsafe_allow_html=True)
+            design_sources = _read_upload_group(
+                "Choose RTL design files",
+                key="design_sources",
+                help_text="Choose one or more .v, .sv, .vh, or .svh design files.",
+            )
+            render_upload_errors(st.session_state["design_sources_errors"])
+            render_source_summary("Selected design files", design_sources)
+        with testbench_col:
+            st.markdown('<div class="upload-kind"><span class="upload-kind-badge upload-kind-bench">TB</span>'
+                        '<span><strong>Testbench & support</strong><small>Testbenches, helpers, and includes</small></span></div>',
+                        unsafe_allow_html=True)
+            testbench_sources = _read_upload_group(
+                "Choose testbench/support files",
+                key="testbench_sources",
+                help_text="Choose testbenches and Verilog helper/include files (.v, .sv, .vh, .svh).",
+            )
+            render_upload_errors(st.session_state["testbench_sources_errors"])
+            render_source_summary("Selected testbench/support files", testbench_sources)
+
+        group_errors = validate_upload_groups(design_sources, testbench_sources)
+        render_upload_errors(group_errors)
+        st.markdown('<div class="action-caption">Run an explicit tool action on the files selected above.</div>', unsafe_allow_html=True)
+        compile_col, verify_col = st.columns(2, gap="small")
+        with compile_col:
+            compile_clicked = st.button(
+                "Compile design", type="secondary", key="workspace_compile",
+                disabled=not design_sources or bool(group_errors), use_container_width=True,
+            )
+        with verify_col:
+            verify_clicked = st.button(
+                "Run verification", type="primary", key="workspace_verify",
+                disabled=not design_sources or not testbench_sources or bool(group_errors), use_container_width=True,
+            )
+
+    if design_sources:
+        with st.expander("Preview uploaded design source"):
+            names = [source.filename for source in design_sources]
+            selected_name = st.selectbox("Source file", names, key="ui_source_preview", label_visibility="collapsed")
+            selected = next(source for source in design_sources if source.filename == selected_name)
+            st.code(selected.content, language="verilog", line_numbers=True)
+
+    with st.expander("Advanced configuration and expected outputs"):
+        st.text_input(
+            "Design top-level module (optional)",
+            help="Used only by compile-only. Leave blank to omit Icarus -s.",
+            key="design_top_module",
+        )
+        st.text_input(
+            "Testbench top-level module",
+            placeholder="e.g. tb_counter",
+            help="Must name a module declared in the testbench files.",
+            key="testbench_top_module",
+        )
+        compile_col, run_col = st.columns(2)
+        with compile_col:
+            st.number_input("Compile timeout (seconds)", min_value=0.1, value=30.0, step=1.0, key="compile_timeout")
+        with run_col:
+            st.number_input("Verification timeout (seconds)", min_value=0.1, value=30.0, step=1.0, key="verification_timeout")
+        st.checkbox("Check expected stdout", key="verification_use_expectations")
+        expectations_enabled = st.session_state.get("verification_use_expectations", False)
+        st.text_area(
+            "Expected exact output lines (one per line)",
+            disabled=not expectations_enabled,
+            key="verification_expected_lines",
+        )
+        st.text_input(
+            "Expected stdout markers (comma-separated)",
+            disabled=not expectations_enabled,
+            key="verification_expected_markers",
+        )
+    return design_sources, testbench_sources, group_errors, compile_clicked, verify_clicked
+
+
+def _render_compilation_action(design_sources, group_errors) -> None:
+    design_top_module = st.session_state.get("design_top_module", "")
+    timeout = st.session_state.get("compile_timeout", 30.0)
+    if not design_sources:
+        st.warning("Upload at least one design source file before compiling.")
+        return
+    if group_errors:
+        render_upload_errors(group_errors)
+        return
+    with st.status("Preparing compilation...", expanded=True) as progress:
+        try:
+            result = compile_uploaded_sources(
+                design_sources,
+                top_module=design_top_module,
+                timeout_seconds=timeout,
+                progress_callback=lambda stage: _update_progress(progress, stage),
+            )
+        except UploadValidationError as exc:
+            progress.update(label="Compilation inputs rejected", state="error")
+            st.session_state["ui_compilation_result"] = None
+            render_upload_errors(exc.errors)
+        else:
+            progress.update(
+                label="Compilation completed" if result.succeeded else f"Compilation {result.status.value}",
+                state="complete" if result.succeeded else "error",
+            )
+            st.session_state["ui_compilation_result"] = result
+            st.session_state["ui_compilation_snapshot"] = (design_sources, design_top_module, timeout)
+
+
+def _render_verification_action(design_sources, testbench_sources, group_errors) -> None:
+    top_module = st.session_state.get("testbench_top_module", "")
+    timeout = st.session_state.get("verification_timeout", 30.0)
+    use_expectations = st.session_state.get("verification_use_expectations", False)
+    expected_lines_text = st.session_state.get("verification_expected_lines", "")
+    expected_markers_text = st.session_state.get("verification_expected_markers", "")
+    expected_lines = tuple(line for line in expected_lines_text.splitlines() if line) if use_expectations else ()
+    expected_markers = tuple(marker.strip() for marker in expected_markers_text.split(",") if marker.strip()) if use_expectations else ()
+    if not design_sources or not testbench_sources:
+        st.warning("Add at least one design source and one testbench/support file before running verification.")
+        return
+    if not top_module.strip():
+        st.warning("Enter the testbench top-level module name before running verification.")
+        return
+    if group_errors:
+        render_upload_errors(group_errors)
+        return
+    if use_expectations and not expected_lines and not expected_markers:
+        st.warning("Add at least one expected line or marker, or turn off expected-output checking.")
+        return
+
+    snapshot = _verification_snapshot(
+        design_sources, testbench_sources, top_module, timeout, expected_lines, expected_markers
+    )
+    with st.status("Preparing verification...", expanded=True) as progress:
+        try:
+            result = verify_uploaded_sources(
+                design_sources,
+                testbench_sources,
+                top_module=top_module,
+                timeout_seconds=timeout,
+                expected_lines=expected_lines,
+                expected_markers=expected_markers,
+                progress_callback=lambda stage: _update_progress(progress, stage),
+            )
+        except UploadValidationError as exc:
+            progress.update(label="Verification inputs rejected", state="error")
+            st.session_state["ui_case_result"] = None
+            render_upload_errors(exc.errors)
+        else:
+            successful_execution = result.outcome in (
+                CaseOutcome.EXPECTATIONS_SATISFIED,
+                CaseOutcome.COMPLETED_WITHOUT_EXPECTATIONS,
+            )
+            progress.update(
+                label=f"Run finished: {result.outcome.value}",
+                state="complete" if successful_execution else "error",
+            )
+            st.session_state["ui_case_result"] = result
+            st.session_state["ui_verification_snapshot"] = snapshot
+
+
+def _render_results() -> None:
+    st.markdown('<div class="section-heading">Run Results</div>', unsafe_allow_html=True)
+    compilation = st.session_state.get("ui_compilation_result")
+    case_result = st.session_state.get("ui_case_result")
+    if compilation is None and case_result is None:
+        st.markdown(
+            '<div class="empty-card"><strong>Nothing has run yet</strong>'
+            '<span>Compilation and simulation evidence will appear here after you choose an action.</span></div>',
+            unsafe_allow_html=True,
+        )
+        return
+    latest_compilation = compilation or (case_result.compilation if case_result else None)
+    latest_simulation = case_result.simulation if case_result else None
+    compile_col, simulation_col = st.columns(2, gap="medium")
+    with compile_col:
+        with st.container(border=True):
+            st.markdown('<div class="panel-heading">01 / COMPILATION</div>', unsafe_allow_html=True)
+            if latest_compilation is None:
+                st.markdown('<div class="compact-empty">No compile result yet.</div>', unsafe_allow_html=True)
+            else:
+                render_compilation_result(latest_compilation)
+    with simulation_col:
+        with st.container(border=True):
+            st.markdown('<div class="panel-heading">02 / SIMULATION</div>', unsafe_allow_html=True)
+            if latest_simulation is None:
+                st.markdown('<div class="compact-empty">No simulation was run.</div>', unsafe_allow_html=True)
+            else:
+                render_simulation_result(latest_simulation)
+                render_waveforms(case_result.waveforms, case_result.waveform_errors)
+
+    if case_result is not None:
+        st.markdown('<div class="section-heading section-heading-spaced">Verification assessment</div>', unsafe_allow_html=True)
+        with st.container(border=True):
+            render_case_overview(case_result)
+            if case_result.errors:
+                for error in case_result.errors:
+                    st.error(error)
+            if case_result.diagnostics is not None:
+                render_diagnostic_report(case_result.diagnostics)
+
+    compile_snapshot = st.session_state.get("ui_compilation_snapshot")
+    if compilation is not None and compile_snapshot is not None:
+        current = (
+            st.session_state.get("design_sources", ()),
+            st.session_state.get("design_top_module", ""),
+            st.session_state.get("compile_timeout", 30.0),
+        )
+        if compile_snapshot != current:
+            st.caption("The compilation result belongs to an earlier input selection.")
+    if case_result is not None and st.session_state.get("ui_verification_snapshot") is not None:
+        current_verification = _verification_snapshot(
+            st.session_state.get("design_sources", ()),
+            st.session_state.get("testbench_sources", ()),
+            st.session_state.get("testbench_top_module", ""),
+            st.session_state.get("verification_timeout", 30.0),
+            tuple(line for line in st.session_state.get("verification_expected_lines", "").splitlines() if line)
+            if st.session_state.get("verification_use_expectations", False) else (),
+            tuple(marker.strip() for marker in st.session_state.get("verification_expected_markers", "").split(",") if marker.strip())
+            if st.session_state.get("verification_use_expectations", False) else (),
+        )
+        if st.session_state["ui_verification_snapshot"] != current_verification:
+            st.caption("The verification result belongs to earlier inputs.")
+
+
+def _render_diagnostics() -> None:
+    st.markdown('<div class="section-heading">Diagnostics</div>', unsafe_allow_html=True)
+    result = st.session_state.get("ui_case_result")
+    compilation = st.session_state.get("ui_compilation_result")
+    if result is None and compilation is None:
+        st.markdown(
+            '<div class="empty-card"><strong>No diagnostics to review</strong>'
+            '<span>Run a compile or testbench check to collect tool output and diagnostic evidence.</span></div>',
+            unsafe_allow_html=True,
+        )
+        return
+    compile_diagnostic, simulation_diagnostic = st.columns(2, gap="medium")
+    with compile_diagnostic:
+        with st.container(border=True):
+            st.markdown('<div class="panel-heading">COMPILER OUTPUT</div>', unsafe_allow_html=True)
+            compile_result = compilation or (result.compilation if result else None)
+            if compile_result is None:
+                st.caption("No compiler run is available.")
+            elif compile_result.stderr or compile_result.stdout:
+                if compile_result.stderr:
+                    st.code(compile_result.stderr, language="text")
+                if compile_result.stdout:
+                    st.code(compile_result.stdout, language="text")
+            else:
+                st.caption("The compiler reported no additional output.")
+    with simulation_diagnostic:
+        with st.container(border=True):
+            st.markdown('<div class="panel-heading">STRUCTURED DIAGNOSTICS</div>', unsafe_allow_html=True)
+            if result is not None and result.diagnostics is not None:
+                render_diagnostic_report(result.diagnostics)
+            else:
+                st.caption("No simulation diagnostic report is available yet.")
+
+
+def _render_verification() -> None:
+    st.markdown('<div class="section-heading">Verification assessment</div>', unsafe_allow_html=True)
+    result = st.session_state.get("ui_case_result")
+    if result is None:
+        st.markdown(
+            '<div class="empty-card"><strong>No verification run yet</strong>'
+            '<span>Select a testbench top-level module in Workspace, then use Run testbench.</span></div>',
+            unsafe_allow_html=True,
+        )
+        return
+    with st.container(border=True):
+        render_case_overview(result)
+        if result.outcome is CaseOutcome.EXPECTATIONS_SATISFIED:
+            st.success("Expected output matched the actual simulator output.")
+        elif result.outcome is CaseOutcome.COMPLETED_WITHOUT_EXPECTATIONS:
+            st.warning("Execution completed, but no expected output was supplied. This is not a verified pass.")
+        elif result.outcome is CaseOutcome.EXPECTATIONS_FAILED:
+            st.error("The simulator output did not match the supplied expected output.")
+        elif result.outcome is CaseOutcome.COMPILE_FAILED:
+            st.error("Compilation failed, so simulation was not attempted.")
+        elif result.outcome is CaseOutcome.SIMULATION_FAILED:
+            st.error("The VVP simulation failed or could not start.")
+        else:
+            st.error("Verification inputs were invalid.")
+        st.caption("Status comes from Icarus Verilog, VVP, and supplied expected-output checks. AI does not determine it.")
+
+
+def _render_ai_placeholder() -> None:
+    st.markdown('<div class="section-heading">AI assistant</div>', unsafe_allow_html=True)
+    st.markdown(
+        '<div class="assistant-placeholder"><div class="assistant-badge">AI</div>'
+        '<div><strong>Evidence-guided explanations</strong>'
+        '<p>Gemini assistance will appear here in a later stage, grounded in compiler, simulator, and verification evidence.</p>'
+        '<small>AI suggestions will remain separate from verified tool results.</small></div></div>',
+        unsafe_allow_html=True,
+    )
+
+
+def main() -> None:
+    """Render the local engineering workspace and explicit tool actions."""
+    st.set_page_config(page_title="LogicLens", page_icon=str(_FAVICON_PATH), layout="wide")
+    st.markdown(f"<style>{APP_CSS}</style>", unsafe_allow_html=True)
+    st.session_state.setdefault("design_sources", ())
+    st.session_state.setdefault("testbench_sources", ())
+    st.session_state.setdefault("design_sources_errors", ())
+    st.session_state.setdefault("testbench_sources_errors", ())
+    page = _render_sidebar()
+
+    compile_clicked, verify_clicked = _render_header(page)
+    st.markdown('<div class="top-rule"></div>', unsafe_allow_html=True)
+
+    design_sources = st.session_state.get("design_sources", ())
+    testbench_sources = st.session_state.get("testbench_sources", ())
+    group_errors = validate_upload_groups(design_sources, testbench_sources)
+    if page == "Workspace":
+        design_sources, testbench_sources, group_errors, compile_clicked, verify_clicked = _render_workspace()
+    elif page == "Run Results":
+        _render_results()
+    elif page == "Diagnostics":
+        _render_diagnostics()
+    elif page == "Verification":
+        _render_verification()
+    else:
+        _render_ai_placeholder()
+
+    if compile_clicked:
+        _render_compilation_action(design_sources, group_errors)
+        latest_compilation = st.session_state.get("ui_compilation_result")
+        if latest_compilation is not None:
+            st.markdown('<div class="section-heading section-heading-spaced">Compilation result</div>', unsafe_allow_html=True)
+            render_compilation_result(latest_compilation)
+    if verify_clicked:
+        _render_verification_action(design_sources, testbench_sources, group_errors)
+        latest_case_result = st.session_state.get("ui_case_result")
+        if latest_case_result is not None:
+            st.markdown('<div class="section-heading section-heading-spaced">Verification result</div>', unsafe_allow_html=True)
+            _render_case_result(latest_case_result)
+
+    st.markdown('<div class="footer-note">Local-first workflow · Icarus Verilog + VVP · evidence-based verification</div>', unsafe_allow_html=True)
+
+
+if __name__ == "__main__":
+    main()
