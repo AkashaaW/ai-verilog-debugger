@@ -354,7 +354,7 @@ def _render_verification_action(design_sources, testbench_sources, group_errors)
 
 
 def _render_results() -> None:
-    st.markdown('<div class="section-heading">Run results</div>', unsafe_allow_html=True)
+    st.markdown('<div class="section-heading">Run Results</div>', unsafe_allow_html=True)
     compilation = st.session_state.get("ui_compilation_result")
     case_result = st.session_state.get("ui_case_result")
     if compilation is None and case_result is None:
@@ -507,7 +507,7 @@ def main() -> None:
     group_errors = validate_upload_groups(design_sources, testbench_sources)
     if page == "Workspace":
         design_sources, testbench_sources, group_errors, compile_clicked, verify_clicked = _render_workspace()
-    elif page == "Run results":
+    elif page == "Run Results":
         _render_results()
     elif page == "Diagnostics":
         _render_diagnostics()
