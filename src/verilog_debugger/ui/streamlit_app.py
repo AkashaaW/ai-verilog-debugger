@@ -9,13 +9,16 @@ from shutil import which
 import streamlit as st
 
 from verilog_debugger.ui.controller import (
+    AIControllerError,
     UploadValidationError,
     compile_uploaded_sources,
+    explain_diagnostics,
     uploaded_files_to_sources,
     validate_upload_groups,
     verify_uploaded_sources,
 )
 from verilog_debugger.ui.rendering import (
+    render_ai_analysis,
     render_case_overview,
     render_compilation_result,
     render_diagnostic_report,
@@ -76,6 +79,36 @@ def _update_progress(status, stage: str) -> None:
 
 def _verification_snapshot(design_sources, testbench_sources, top_module, timeout, lines, markers):
     return (design_sources, testbench_sources, top_module, timeout, lines, markers)
+
+
+def _current_compilation_snapshot():
+    """Return the same input tuple recorded after a compile-only action."""
+    return (
+        st.session_state.get("design_sources", ()),
+        st.session_state.get("design_top_module", ""),
+        st.session_state.get("compile_timeout", 30.0),
+    )
+
+
+def _current_verification_snapshot():
+    """Return the same input tuple recorded after a verification action."""
+    expectations_enabled = st.session_state.get("verification_use_expectations", False)
+    expected_lines = (
+        tuple(line for line in st.session_state.get("verification_expected_lines", "").splitlines() if line)
+        if expectations_enabled else ()
+    )
+    expected_markers = (
+        tuple(marker.strip() for marker in st.session_state.get("verification_expected_markers", "").split(",") if marker.strip())
+        if expectations_enabled else ()
+    )
+    return _verification_snapshot(
+        st.session_state.get("design_sources", ()),
+        st.session_state.get("testbench_sources", ()),
+        st.session_state.get("testbench_top_module", ""),
+        st.session_state.get("verification_timeout", 30.0),
+        expected_lines,
+        expected_markers,
+    )
 
 
 def _render_case_result(result) -> None:
@@ -240,34 +273,57 @@ def _render_workspace() -> tuple[tuple[SourceFile, ...], tuple[SourceFile, ...],
             st.code(selected.content, language="verilog", line_numbers=True)
 
     with st.expander("Advanced configuration and expected outputs"):
+        # Keep canonical configuration outside widget state: Streamlit removes a
+        # widget's keyed state when its page is not rendered. Snapshots must still
+        # be compared against the user's actual settings on Results/AI pages.
+        widget_defaults = {
+            "ui_design_top_module_input": ("design_top_module", ""),
+            "ui_testbench_top_module_input": ("testbench_top_module", ""),
+            "ui_compile_timeout_input": ("compile_timeout", 30.0),
+            "ui_verification_timeout_input": ("verification_timeout", 30.0),
+            "ui_verification_expectations_input": ("verification_use_expectations", False),
+            "ui_verification_expected_lines_input": ("verification_expected_lines", ""),
+            "ui_verification_expected_markers_input": ("verification_expected_markers", ""),
+        }
+        for widget_key, (config_key, default) in widget_defaults.items():
+            st.session_state.setdefault(config_key, default)
+            st.session_state.setdefault(widget_key, st.session_state[config_key])
+
         st.text_input(
             "Design top-level module (optional)",
             help="Used only by compile-only. Leave blank to omit Icarus -s.",
-            key="design_top_module",
+            key="ui_design_top_module_input",
         )
         st.text_input(
             "Testbench top-level module",
             placeholder="e.g. tb_counter",
             help="Must name a module declared in the testbench files.",
-            key="testbench_top_module",
+            key="ui_testbench_top_module_input",
         )
+        st.session_state["design_top_module"] = st.session_state["ui_design_top_module_input"]
+        st.session_state["testbench_top_module"] = st.session_state["ui_testbench_top_module_input"]
         compile_col, run_col = st.columns(2)
         with compile_col:
-            st.number_input("Compile timeout (seconds)", min_value=0.1, value=30.0, step=1.0, key="compile_timeout")
+            st.number_input("Compile timeout (seconds)", min_value=0.1, step=1.0, key="ui_compile_timeout_input")
         with run_col:
-            st.number_input("Verification timeout (seconds)", min_value=0.1, value=30.0, step=1.0, key="verification_timeout")
-        st.checkbox("Check expected stdout", key="verification_use_expectations")
-        expectations_enabled = st.session_state.get("verification_use_expectations", False)
+            st.number_input("Verification timeout (seconds)", min_value=0.1, step=1.0, key="ui_verification_timeout_input")
+        st.session_state["compile_timeout"] = st.session_state["ui_compile_timeout_input"]
+        st.session_state["verification_timeout"] = st.session_state["ui_verification_timeout_input"]
+        st.checkbox("Check expected stdout", key="ui_verification_expectations_input")
+        st.session_state["verification_use_expectations"] = st.session_state["ui_verification_expectations_input"]
+        expectations_enabled = st.session_state["verification_use_expectations"]
         st.text_area(
             "Expected exact output lines (one per line)",
             disabled=not expectations_enabled,
-            key="verification_expected_lines",
+            key="ui_verification_expected_lines_input",
         )
         st.text_input(
             "Expected stdout markers (comma-separated)",
             disabled=not expectations_enabled,
-            key="verification_expected_markers",
+            key="ui_verification_expected_markers_input",
         )
+        st.session_state["verification_expected_lines"] = st.session_state["ui_verification_expected_lines_input"]
+        st.session_state["verification_expected_markers"] = st.session_state["ui_verification_expected_markers_input"]
     return design_sources, testbench_sources, group_errors, compile_clicked, verify_clicked
 
 
@@ -395,24 +451,11 @@ def _render_results() -> None:
 
     compile_snapshot = st.session_state.get("ui_compilation_snapshot")
     if compilation is not None and compile_snapshot is not None:
-        current = (
-            st.session_state.get("design_sources", ()),
-            st.session_state.get("design_top_module", ""),
-            st.session_state.get("compile_timeout", 30.0),
-        )
+        current = _current_compilation_snapshot()
         if compile_snapshot != current:
             st.caption("The compilation result belongs to an earlier input selection.")
     if case_result is not None and st.session_state.get("ui_verification_snapshot") is not None:
-        current_verification = _verification_snapshot(
-            st.session_state.get("design_sources", ()),
-            st.session_state.get("testbench_sources", ()),
-            st.session_state.get("testbench_top_module", ""),
-            st.session_state.get("verification_timeout", 30.0),
-            tuple(line for line in st.session_state.get("verification_expected_lines", "").splitlines() if line)
-            if st.session_state.get("verification_use_expectations", False) else (),
-            tuple(marker.strip() for marker in st.session_state.get("verification_expected_markers", "").split(",") if marker.strip())
-            if st.session_state.get("verification_use_expectations", False) else (),
-        )
+        current_verification = _current_verification_snapshot()
         if st.session_state["ui_verification_snapshot"] != current_verification:
             st.caption("The verification result belongs to earlier inputs.")
 
@@ -478,15 +521,106 @@ def _render_verification() -> None:
         st.caption("Status comes from Icarus Verilog, VVP, and supplied expected-output checks. AI does not determine it.")
 
 
-def _render_ai_placeholder() -> None:
-    st.markdown('<div class="section-heading">AI assistant</div>', unsafe_allow_html=True)
-    st.markdown(
-        '<div class="assistant-placeholder"><div class="assistant-badge">AI</div>'
-        '<div><strong>Evidence-guided explanations</strong>'
-        '<p>Gemini assistance will appear here in a later stage, grounded in compiler, simulator, and verification evidence.</p>'
-        '<small>AI suggestions will remain separate from verified tool results.</small></div></div>',
-        unsafe_allow_html=True,
+def _render_ai_assistant() -> None:
+    """Explain only compiler or verification results matching current inputs."""
+    st.markdown('<div class="section-heading">AI Diagnostic Explanation</div>', unsafe_allow_html=True)
+    st.info(
+        "Gemini explanations are advisory. Compilation, simulation, and verification "
+        "status continue to come from the tools and supplied expectations."
     )
+
+    design_sources = st.session_state.get("design_sources", ())
+    compilation_snapshot = _current_compilation_snapshot()
+    verification_snapshot = _current_verification_snapshot()
+    stored_compilation = st.session_state.get("ui_compilation_result")
+    stored_case_result = st.session_state.get("ui_case_result")
+
+    compilation_is_current = (
+        stored_compilation is not None
+        and st.session_state.get("ui_compilation_snapshot") == compilation_snapshot
+    )
+    verification_is_current = (
+        stored_case_result is not None
+        and st.session_state.get("ui_verification_snapshot") == verification_snapshot
+    )
+    compilation = stored_compilation if compilation_is_current else None
+    case_result = stored_case_result if verification_is_current else None
+    has_simulation_evidence = case_result is not None and case_result.simulation is not None
+    has_case_compilation_evidence = case_result is not None and case_result.compilation is not None
+    has_evidence = compilation is not None or has_case_compilation_evidence or has_simulation_evidence
+    stale_compilation = stored_compilation is not None and not compilation_is_current
+    stale_verification = stored_case_result is not None and not verification_is_current
+
+    evidence_snapshot = (
+        compilation_snapshot,
+        verification_snapshot,
+        compilation,
+        case_result,
+    )
+    previous_snapshot = st.session_state.get("ui_ai_explanation_snapshot")
+    if previous_snapshot is not None and previous_snapshot != evidence_snapshot:
+        st.session_state["ui_ai_analysis"] = None
+        st.session_state["ui_ai_explanation_error"] = None
+        st.session_state["ui_ai_explanation_snapshot"] = None
+
+    if stale_compilation or stale_verification:
+        stale_kinds = []
+        if stale_compilation:
+            stale_kinds.append("compilation")
+        if stale_verification:
+            stale_kinds.append("verification/simulation")
+        detail = " and ".join(stale_kinds)
+        st.warning(
+            f"Stored {detail} evidence belongs to earlier workspace inputs or configuration. "
+            "It will not be sent to Gemini; rerun the relevant operation to refresh it."
+        )
+
+    if not has_evidence:
+        if stale_compilation or stale_verification:
+            st.warning("No current compiler or simulation evidence is available. Rerun Compile design or Run verification first.")
+        else:
+            st.markdown(
+                '<div class="empty-card"><strong>No compiler or simulation evidence yet</strong>'
+                '<span>Run Compile design or Run verification in Workspace before requesting an explanation.</span></div>',
+                unsafe_allow_html=True,
+            )
+
+    if st.button(
+        "Explain latest diagnostics",
+        type="primary",
+        key="ai_explain_diagnostics",
+        disabled=not has_evidence,
+    ):
+        st.session_state["ui_ai_analysis"] = None
+        st.session_state["ui_ai_explanation_error"] = None
+        st.session_state["ui_ai_explanation_snapshot"] = evidence_snapshot
+        with st.spinner("Preparing current tool evidence and requesting an AI explanation..."):
+            try:
+                st.session_state["ui_ai_analysis"] = explain_diagnostics(
+                    tuple(design_sources),
+                    compilation_result=compilation,
+                    case_result=case_result,
+                )
+            except AIControllerError as exc:
+                st.session_state["ui_ai_explanation_error"] = (exc.category, str(exc))
+            except Exception:
+                st.session_state["ui_ai_explanation_error"] = (
+                    "provider_failure",
+                    "The AI explanation could not be completed. Please try again.",
+                )
+
+    error = st.session_state.get("ui_ai_explanation_error")
+    if error:
+        category, message = error
+        label = category.replace("_", " ").title()
+        st.error(f"{label}: {message}")
+
+    analysis = st.session_state.get("ui_ai_analysis")
+    if analysis is not None:
+        if st.session_state.get("ui_ai_explanation_snapshot") != evidence_snapshot:
+            st.warning("This explanation belongs to earlier inputs. Request a fresh explanation for the current evidence.")
+        else:
+            render_ai_analysis(analysis)
 
 
 def main() -> None:
@@ -513,8 +647,8 @@ def main() -> None:
         _render_diagnostics()
     elif page == "Verification":
         _render_verification()
-    else:
-        _render_ai_placeholder()
+    elif page == "AI Assistant":
+        _render_ai_assistant()
 
     if compile_clicked:
         _render_compilation_action(design_sources, group_errors)

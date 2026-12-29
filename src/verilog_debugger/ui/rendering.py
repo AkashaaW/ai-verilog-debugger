@@ -111,6 +111,10 @@ def render_ai_analysis(analysis: AIAnalysis) -> None:
     for issue in analysis.issues:
         with st.expander(issue.title):
             st.write(issue.explanation)
+            if issue.likely_causes:
+                st.markdown("**Likely causes**")
+                for cause in issue.likely_causes:
+                    st.markdown(f"- {cause}")
             for reference in issue.evidence_references:
                 st.caption(f"Evidence {reference.reference_id}: {reference.quote}")
             for correction in issue.suggested_corrections:
