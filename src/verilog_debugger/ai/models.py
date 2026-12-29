@@ -20,10 +20,27 @@ class Confidence(str, Enum):
 
 
 _UNSUPPORTED_VERIFICATION_CLAIM = re.compile(
-    r"\b(?:design|module|implementation|circuit)\s+(?:is|was|has been|passes|passed|compiles)\s+"
-    r"(?:correct|verified|successfully|verification|simulation|tests?|without errors)\b",
+    r"(?:"
+    r"\b(?:design|module|implementation|circuit)\s+(?:(?:is|was|has been|has)\s+)?"
+    r"(?!not\b)(?:correct|verified|passed|passes|compiled|compiles|succeeded|successfully compiled)\b"
+    r"|\b(?:all\s+|the\s+|these\s+|your\s+)?(?:tests?|simulations?|verification(?:\s+tests?)?|compilations?|checks?)"
+    r"\s+(?:(?:have|has|were|was|are|is|did)\s+)?(?!not\b)"
+    r"(?:passed|pass|passing|succeeded|succeeding|successful|completed successfully|green)\b"
+    r"|\b(?:verified|passed|succeeded)\s+(?:the\s+)?"
+    r"(?:design|module|implementation|circuit|tests?|simulation|verification)\b"
+    r")",
     re.IGNORECASE,
 )
+
+
+def has_unsupported_verification_claim(text: str) -> bool:
+    """Return whether text affirmatively claims successful design verification."""
+    for match in _UNSUPPORTED_VERIFICATION_CLAIM.finditer(text):
+        prefix = text[:match.start()]
+        if re.search(r"\b(?:not|never)(?:\s+(?:yet|currently|fully|successfully))*\s+$", prefix, re.IGNORECASE):
+            continue
+        return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -124,10 +141,12 @@ def parse_analysis(response_text: str, *, allowed_evidence: dict[str, str]) -> A
         raise AIResponseValidationError("The AI response has missing or unexpected fields.")
     if not isinstance(raw["summary"], str) or not raw["summary"].strip():
         raise AIResponseValidationError("summary must be a non-empty string.")
-    if _UNSUPPORTED_VERIFICATION_CLAIM.search(raw["summary"]):
+    if has_unsupported_verification_claim(raw["summary"]):
         raise AIResponseValidationError("The AI response made an unsupported verification claim.")
     if not isinstance(raw["uncertainty"], str):
         raise AIResponseValidationError("uncertainty must be a string.")
+    if has_unsupported_verification_claim(raw["uncertainty"]):
+        raise AIResponseValidationError("The AI response made an unsupported verification claim.")
     if raw["verification_status"] != "not_assessed_by_ai":
         raise AIResponseValidationError("AI cannot set verification status.")
     try:
@@ -144,10 +163,15 @@ def parse_analysis(response_text: str, *, allowed_evidence: dict[str, str]) -> A
             raise AIResponseValidationError("An issue is incomplete or has unexpected fields.")
         if not all(isinstance(item[key], str) and item[key].strip() for key in ("title", "explanation")):
             raise AIResponseValidationError("Issue title and explanation must be non-empty strings.")
-        if _UNSUPPORTED_VERIFICATION_CLAIM.search(item["explanation"]):
+        if any(
+            has_unsupported_verification_claim(item[key])
+            for key in ("title", "explanation")
+        ):
             raise AIResponseValidationError("The AI response made an unsupported verification claim.")
         if not _string_list(item["likely_causes"]):
             raise AIResponseValidationError("likely_causes must be an array of strings.")
+        if any(has_unsupported_verification_claim(cause) for cause in item["likely_causes"]):
+            raise AIResponseValidationError("The AI response made an unsupported verification claim.")
         if not isinstance(item["evidence_references"], list):
             raise AIResponseValidationError("evidence_references must be an array.")
 
@@ -173,6 +197,8 @@ def parse_analysis(response_text: str, *, allowed_evidence: dict[str, str]) -> A
             values = (correction["target"], correction["suggested_change"], correction["rationale"])
             if not all(isinstance(value, str) and value.strip() for value in values):
                 raise AIResponseValidationError("Correction fields must be non-empty strings.")
+            if any(has_unsupported_verification_claim(value) for value in values):
+                raise AIResponseValidationError("The AI response made an unsupported verification claim.")
             corrections.append(CorrectionSuggestion(*values))
         issues.append(IdentifiedIssue(
             title=item["title"], explanation=item["explanation"],
