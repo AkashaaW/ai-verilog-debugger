@@ -305,18 +305,35 @@ def test_live_gemini_integration():
 
 
 @pytest.mark.parametrize(
-    "claim",
+    ("claim", "expected"),
     [
-        "All checks are green.",
-        "All checks are not green yet.",
-        "The design is not verified.",
+        ("All checks are green.", True),
+        ("All checks are not green yet.", False),
+        ("The design is not verified.", False),
+        ("All tests are passing.", True),
+        ("The tests are passing.", True),
+        ("All tests are succeeding.", True),
+        ("All simulations are successful.", True),
+        ("The tests are not passing.", False),
+        ("The simulation has not been confirmed.", False),
+        ("The signal is passing through the buffer.", False),
+        ("A successful reset sequence is expected here.", False),
     ],
 )
-def test_claim_checker_detects_affirmative_paraphrases_and_allows_negation(claim):
+def test_claim_checker_detects_affirmative_paraphrases_and_allows_negation(claim, expected):
     from verilog_debugger.ai.models import has_unsupported_verification_claim
 
-    expected = claim == "All checks are green."
     assert has_unsupported_verification_claim(claim) is expected
+
+
+def test_new_success_phrasings_are_rejected_in_diagnostic_analysis():
+    content = json.loads(response_json())
+    content["summary"] = "All tests are passing."
+
+    with pytest.raises(AIClientError, match="unsupported verification claim"):
+        DebuggingAssistant(FakeClient(json.dumps(content))).analyze(
+            source_files={}, compilation_report=compiler_report()
+        )
 
 
 def test_negated_verification_wording_is_allowed_in_analysis():

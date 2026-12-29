@@ -428,6 +428,9 @@ def test_execute_proposals_rejects_duplicate_selected_case_ids():
     [
         ("name", "The design passed all tests."),
         ("intended_behavior", "Verification succeeded for the design."),
+        ("intended_behavior", "All tests are passing."),
+        ("assumptions", "The tests are passing."),
+        ("uncertainty", "All simulations are successful."),
         ("assumptions", "All checks are green."),
         ("uncertainty", "The module is verified."),
         ("testbench_source", "// The design compiled successfully\nmodule reset_tb; endmodule"),

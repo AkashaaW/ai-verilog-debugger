@@ -25,7 +25,7 @@ _UNSUPPORTED_VERIFICATION_CLAIM = re.compile(
     r"(?!not\b)(?:correct|verified|passed|passes|compiled|compiles|succeeded|successfully compiled)\b"
     r"|\b(?:all\s+|the\s+|these\s+|your\s+)?(?:tests?|simulations?|verification(?:\s+tests?)?|compilations?|checks?)"
     r"\s+(?:(?:have|has|were|was|are|is|did)\s+)?(?!not\b)"
-    r"(?:passed|pass|succeeded|successful|completed successfully|green)\b"
+    r"(?:passed|pass|passing|succeeded|succeeding|successful|completed successfully|green)\b"
     r"|\b(?:verified|passed|succeeded)\s+(?:the\s+)?"
     r"(?:design|module|implementation|circuit|tests?|simulation|verification)\b"
     r")",
