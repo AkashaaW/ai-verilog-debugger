@@ -145,6 +145,30 @@ def test_ai_verification_claim_in_free_text_is_rejected():
         )
 
 
+@pytest.mark.parametrize(
+    ("field_path", "claim"),
+    [
+        (("issues", 0, "title"), "The design passed all tests."),
+        (("issues", 0, "likely_causes", 0), "All tests passed successfully."),
+        (("issues", 0, "suggested_corrections", 0, "target"), "The module is verified."),
+        (("issues", 0, "suggested_corrections", 0, "suggested_change"), "The design compiled successfully."),
+        (("issues", 0, "suggested_corrections", 0, "rationale"), "Verification passed."),
+        (("uncertainty",), "The design is verified."),
+    ],
+)
+def test_unsupported_verification_claims_are_rejected_in_every_visible_ai_text_field(field_path, claim):
+    content = json.loads(response_json())
+    target = content
+    for key in field_path[:-1]:
+        target = target[key]
+    target[field_path[-1]] = claim
+
+    with pytest.raises(AIClientError, match="unsupported verification claim"):
+        DebuggingAssistant(FakeClient(json.dumps(content))).analyze(
+            source_files={}, compilation_report=compiler_report()
+        )
+
+
 def test_missing_credentials_are_reported_without_constructing_sdk(monkeypatch):
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     with pytest.raises(AIClientError, match="GEMINI_API_KEY"):
@@ -278,3 +302,30 @@ def test_live_gemini_integration():
     assert analysis.summary
     assert analysis.verification_status == "not_assessed_by_ai"
     assert all(issue.evidence_references for issue in analysis.issues)
+
+
+@pytest.mark.parametrize(
+    "claim",
+    [
+        "All checks are green.",
+        "All checks are not green yet.",
+        "The design is not verified.",
+    ],
+)
+def test_claim_checker_detects_affirmative_paraphrases_and_allows_negation(claim):
+    from verilog_debugger.ai.models import has_unsupported_verification_claim
+
+    expected = claim == "All checks are green."
+    assert has_unsupported_verification_claim(claim) is expected
+
+
+def test_negated_verification_wording_is_allowed_in_analysis():
+    content = json.loads(response_json())
+    content["summary"] = "The design is not verified yet; the evidence only shows a syntax diagnostic."
+    content["uncertainty"] = "The design has not been verified with the supplied testbench."
+
+    result = DebuggingAssistant(FakeClient(json.dumps(content))).analyze(
+        source_files={}, compilation_report=compiler_report()
+    )
+
+    assert result.summary == content["summary"]

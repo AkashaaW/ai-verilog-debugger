@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from verilog_debugger.ai.client import AIClientError, StructuredAIClient
+from verilog_debugger.ai.models import has_unsupported_verification_claim
 from verilog_debugger.verification.models import (
     CaseOrigin,
     ExpectationOrigin,
@@ -100,6 +101,14 @@ class TestGenerationAssistant:
                 raise ValueError("AI test proposal text fields must be non-empty strings.")
             if any(not isinstance(raw[key], list) or any(not isinstance(item, str) for item in raw[key]) for key in ("assumptions", "expected_lines", "expected_markers")):
                 raise ValueError("AI assumptions and expected outputs must be arrays of strings.")
+            visible_text = (
+                *(raw[key] for key in strings),
+                *raw["assumptions"],
+                *raw["expected_lines"],
+                *raw["expected_markers"],
+            )
+            if any(has_unsupported_verification_claim(value) for value in visible_text):
+                raise ValueError("AI test proposal contains an unsupported verification claim.")
             expected = None
             if raw["expected_lines"] or raw["expected_markers"]:
                 expected = ExpectedOutcome(
