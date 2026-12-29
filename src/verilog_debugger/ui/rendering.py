@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import streamlit as st
 
+from verilog_debugger.ai.generation import GeneratedTestProposal
 from verilog_debugger.ai.models import AIAnalysis
 from verilog_debugger.diagnostics.models import DiagnosticReport
 from verilog_debugger.engines.compilation import CompilationResult
@@ -120,6 +121,36 @@ def render_ai_analysis(analysis: AIAnalysis) -> None:
             for correction in issue.suggested_corrections:
                 st.markdown(f"**Suggestion for {correction.target}:** {correction.suggested_change}")
                 st.caption(correction.rationale)
+
+
+def render_test_proposal(proposal: GeneratedTestProposal) -> None:
+    """Render a generated testbench proposal as advisory, unexecuted content."""
+    case = proposal.case
+    st.caption("AI-proposed · Not executed or verified")
+    st.markdown("**Intended behavior**")
+    st.write(proposal.intended_behavior)
+    st.markdown("**Assumptions**")
+    if proposal.assumptions:
+        for assumption in proposal.assumptions:
+            st.markdown(f"- {assumption}")
+    else:
+        st.caption("No assumptions supplied.")
+    st.markdown("**Uncertainty**")
+    st.write(proposal.uncertainty)
+    st.markdown(f"**Top-level module:** `{case.top_module}`")
+    for source in case.testbench_sources:
+        st.markdown(f"**Testbench source: `{source.filename}`**")
+        st.code(source.content, language="verilog")
+    st.markdown("**Proposed expectations · Not approved**")
+    if case.expected is None:
+        st.caption("No expected output was proposed.")
+    else:
+        if case.expected.lines:
+            st.markdown("Exact output lines")
+            st.code("\n".join(case.expected.lines), language="text")
+        if case.expected.markers:
+            st.markdown("Output markers")
+            st.code("\n".join(case.expected.markers), language="text")
 
 
 def render_verification_run(run: VerificationRun) -> None:
