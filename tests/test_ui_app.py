@@ -433,15 +433,12 @@ def test_replacing_case_result_invalidates_cached_explanation(monkeypatch):
 
 def test_rerunning_compile_refreshes_snapshot_and_reenables_explanation(monkeypatch):
     sources = (SourceFile("counter.v", "module counter; endmodule"),)
-    upload_calls = []
-
-    def uploaded_sources(_uploaded):
-        upload_calls.append(True)
-        return sources if len(upload_calls) % 2 == 1 else ()
-
-    monkeypatch.setattr(controller, "uploaded_files_to_sources", uploaded_sources)
     monkeypatch.setattr(controller, "compile_uploaded_sources", lambda *_args, **_kwargs: _failed_compilation())
     app = AppTest.from_file(str(APP_PATH), default_timeout=15).run()
+    next(item for item in app.file_uploader if item.key.startswith("design_sources_uploader_")).set_value(
+        ("counter.v", sources[0].content.encode(), "text/plain")
+    )
+    app.run()
     compile_button = next(item for item in app.button if item.key == "workspace_compile")
     assert not compile_button.disabled
     compile_button.click()
@@ -889,4 +886,195 @@ def test_generation_error_is_cleared_when_its_input_snapshot_changes(monkeypatch
 
     assert app.session_state["ui_ai_test_generation_error"] is None
     assert not any("Missing Credentials" in item.value for item in app.error)
+    assert not app.exception
+
+
+def _candidate_uploader(app):
+    return next(item for item in app.file_uploader if item.key.startswith("ui_candidate_design_uploader_"))
+
+
+def _upload_baseline_file(app, filename="original.v"):
+    next(item for item in app.file_uploader if item.key.startswith("design_sources_uploader_")).set_value(
+        (filename, b"module original; endmodule", "text/plain")
+    )
+    app.run()
+
+
+def test_candidate_upload_is_validated_and_kept_separate_from_baseline():
+    app = AppTest.from_file(str(APP_PATH), default_timeout=15).run()
+    baseline = (SourceFile("original.v", "module original; endmodule"),)
+    _upload_baseline_file(app)
+
+    _candidate_uploader(app).set_value(
+        ("candidate.sv", b"module candidate; endmodule", "text/plain")
+    )
+    app.run()
+
+    assert app.session_state["candidate_design_sources"] == (
+        SourceFile("candidate.sv", "module candidate; endmodule"),
+    )
+    assert app.session_state["design_sources"] == baseline
+    visible_files = "\n".join(item.value for item in app.markdown)
+    assert "Original workspace sources" in visible_files
+    assert "Candidate design sources" in visible_files
+    assert any("file-row" in item.value and "candidate.sv" in item.value for item in app.markdown)
+    assert not app.exception
+
+
+def test_invalid_candidate_upload_is_rejected_without_changing_baseline():
+    app = AppTest.from_file(str(APP_PATH), default_timeout=15).run()
+    baseline = (SourceFile("original.v", "module original; endmodule"),)
+    _upload_baseline_file(app)
+
+    _candidate_uploader(app).set_value(("candidate.v", b"", "text/plain"))
+    app.run()
+
+    assert app.session_state["candidate_design_sources"] == ()
+    assert any("is empty" in item.value for item in app.error)
+    assert app.session_state["design_sources"] == baseline
+    assert not app.exception
+
+
+def test_candidate_upload_rejects_case_insensitive_duplicate_filenames():
+    app = AppTest.from_file(str(APP_PATH), default_timeout=15).run()
+
+    _candidate_uploader(app).set_value(
+        [
+            ("candidate.v", b"module candidate; endmodule", "text/plain"),
+            ("CANDIDATE.V", b"module candidate2; endmodule", "text/plain"),
+        ]
+    )
+    app.run()
+
+    assert app.session_state["candidate_design_sources"] == ()
+    assert any("Duplicate upload filename" in item.value for item in app.error)
+    assert not app.exception
+
+
+def test_valid_candidate_replacement_replaces_previous_selection_without_touching_baseline():
+    app = AppTest.from_file(str(APP_PATH), default_timeout=15).run()
+    baseline = (SourceFile("original.v", "module original; endmodule"),)
+    _upload_baseline_file(app)
+    uploader = _candidate_uploader(app)
+    uploader.set_value(("first.v", b"module first; endmodule", "text/plain"))
+    app.run()
+
+    _candidate_uploader(app).set_value(("replacement.sv", b"module replacement; endmodule", "text/plain"))
+    app.run()
+
+    assert app.session_state["candidate_design_sources"] == (
+        SourceFile("replacement.sv", "module replacement; endmodule"),
+    )
+    assert app.session_state["design_sources"] == baseline
+    assert not app.exception
+
+
+def test_mixed_valid_and_invalid_candidate_upload_is_rejected_atomically():
+    app = AppTest.from_file(str(APP_PATH), default_timeout=15).run()
+    baseline = (SourceFile("original.v", "module original; endmodule"),)
+    _upload_baseline_file(app)
+    _candidate_uploader(app).set_value(
+        [
+            ("good.v", b"module good; endmodule", "text/plain"),
+            ("bad.sv", b"\xff", "text/plain"),
+        ]
+    )
+    app.run()
+
+    assert app.session_state["candidate_design_sources"] == ()
+    assert any("not valid UTF-8" in item.value for item in app.error)
+    assert app.session_state["design_sources"] == baseline
+    assert not app.exception
+
+
+def test_compile_and_verification_actions_receive_only_baseline_sources(monkeypatch):
+    app = AppTest.from_file(str(APP_PATH), default_timeout=15).run()
+    baseline = (SourceFile("original.v", "module original; endmodule"),)
+    _upload_baseline_file(app)
+    _candidate_uploader(app).set_value(("candidate.v", b"module candidate; endmodule", "text/plain"))
+    app.run()
+
+    next(item for item in app.file_uploader if item.key.startswith("testbench_sources_uploader_")).set_value(
+        ("tb.v", b"module tb; initial $finish; endmodule", "text/plain")
+    )
+    app.run()
+    next(item for item in app.text_input if item.key == "ui_testbench_top_module_input").set_value("tb")
+    app.run()
+
+    compilation_inputs = []
+    verification_inputs = []
+    case = VerificationCase("uploaded", "Uploaded", (SourceFile("tb.v", "module tb; endmodule"),), "tb")
+    monkeypatch.setattr(
+        controller,
+        "compile_uploaded_sources",
+        lambda sources, **_kwargs: compilation_inputs.append(sources) or _failed_compilation(),
+    )
+    monkeypatch.setattr(
+        controller,
+        "verify_uploaded_sources",
+        lambda design, _testbench, **_kwargs: verification_inputs.append(design)
+        or CaseResult(case, CaseOutcome.COMPLETED_WITHOUT_EXPECTATIONS),
+    )
+
+    next(item for item in app.button if item.key == "workspace_compile").click()
+    app.run()
+    next(item for item in app.button if item.key == "workspace_verify").click()
+    app.run()
+
+    assert compilation_inputs == [baseline]
+    assert verification_inputs == [baseline]
+    assert app.session_state["candidate_design_sources"] == (
+        SourceFile("candidate.v", "module candidate; endmodule"),
+    )
+    assert not app.exception
+
+
+def test_candidate_sources_persist_across_reruns_and_explicit_clear():
+    app = AppTest.from_file(str(APP_PATH), default_timeout=15).run()
+    candidate = SourceFile("candidate.v", "module candidate; endmodule")
+    _candidate_uploader(app).set_value((candidate.filename, candidate.content.encode(), "text/plain"))
+    app.run()
+    app.run()
+
+    assert app.session_state["candidate_design_sources"] == (candidate,)
+
+    _candidate_uploader(app).set_value(None)
+    app.run()
+
+    assert app.session_state["candidate_design_sources"] == ()
+    assert not app.exception
+
+
+def test_candidate_sources_persist_across_page_navigation():
+    app = AppTest.from_file(str(APP_PATH), default_timeout=15).run()
+    baseline = (SourceFile("original.v", "module original; endmodule"),)
+    _upload_baseline_file(app)
+    candidate = SourceFile("candidate.v", "module candidate; endmodule")
+    _candidate_uploader(app).set_value((candidate.filename, candidate.content.encode(), "text/plain"))
+    app.run()
+
+    navigation = next(widget for widget in app.radio if widget.label == "Project navigation")
+    navigation.set_value(next(option for option in navigation.options if option.endswith("AI Assistant")))
+    app.run()
+    assert app.session_state["candidate_design_sources"] == (candidate,)
+    assert app.session_state["design_sources"] == baseline
+
+    navigation = next(widget for widget in app.radio if widget.label == "Project navigation")
+    navigation.set_value(next(option for option in navigation.options if option.endswith("Workspace")))
+    app.run()
+
+    assert app.session_state["candidate_design_sources"] == (candidate,)
+    assert app.session_state["design_sources"] == baseline
+    assert any("candidate.v" in item.value for item in app.markdown)
+    assert not app.exception
+
+    next(item for item in app.button if item.key == "ui_clear_baseline_sources").click()
+    app.run()
+    assert app.session_state["design_sources"] == ()
+    assert app.session_state["candidate_design_sources"] == (candidate,)
+
+    next(item for item in app.button if item.key == "ui_clear_candidate_sources").click()
+    app.run()
+    assert app.session_state["candidate_design_sources"] == ()
+    assert any("No candidate files" in item.value for item in app.markdown)
     assert not app.exception
