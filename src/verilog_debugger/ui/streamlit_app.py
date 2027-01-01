@@ -51,24 +51,88 @@ def _read_upload_group(
     *,
     key: str,
     help_text: str,
+    preserve_on_navigation: bool = False,
 ) -> tuple[SourceFile, ...]:
-    """Convert one uploader's current selection and keep it in session state."""
-    uploaded = st.file_uploader(
-        label,
+    """Render an upload group, optionally retaining canonical files across navigation."""
+    generation_key = f"{key}_uploader_generation"
+    st.session_state.setdefault(generation_key, 0)
+    uploader_key = f"{key}_uploader_{st.session_state[generation_key]}"
+    if preserve_on_navigation:
+        st.file_uploader(
+            label,
+            type=["v", "sv", "vh", "svh"],
+            accept_multiple_files=True,
+            key=uploader_key,
+            help=help_text,
+            on_change=_store_upload_group,
+            args=(key, uploader_key),
+        )
+        st.session_state.setdefault(key, ())
+        st.session_state.setdefault(f"{key}_errors", ())
+    else:
+        uploaded = st.file_uploader(
+            label,
+            type=["v", "sv", "vh", "svh"],
+            accept_multiple_files=True,
+            key=uploader_key,
+            help=help_text,
+        )
+        try:
+            sources = uploaded_files_to_sources(uploaded)
+        except UploadValidationError as exc:
+            st.session_state[key] = ()
+            st.session_state[f"{key}_errors"] = exc.errors
+        else:
+            st.session_state[key] = sources
+            st.session_state[f"{key}_errors"] = ()
+    return st.session_state[key]
+
+
+def _store_upload_group(
+    source_key: str,
+    uploader_key: str,
+    error_key: str | None = None,
+) -> None:
+    """Update canonical upload state only after an actual uploader change."""
+    resolved_error_key = error_key or f"{source_key}_errors"
+    try:
+        sources = uploaded_files_to_sources(st.session_state.get(uploader_key))
+    except UploadValidationError as exc:
+        st.session_state[source_key] = ()
+        st.session_state[resolved_error_key] = exc.errors
+    else:
+        st.session_state[source_key] = sources
+        st.session_state[resolved_error_key] = ()
+
+
+def _clear_upload_group(
+    source_key: str,
+    error_key: str | None = None,
+) -> None:
+    """Clear canonical files and make Streamlit render a fresh uploader next run."""
+    st.session_state[source_key] = ()
+    st.session_state[error_key or f"{source_key}_errors"] = ()
+    generation_key = f"{source_key}_uploader_generation"
+    st.session_state[generation_key] = st.session_state.get(generation_key, 0) + 1
+
+
+def _read_candidate_upload_group() -> tuple[SourceFile, ...]:
+    """Render candidate uploads without clearing files when Workspace is revisited."""
+    generation_key = "candidate_design_sources_uploader_generation"
+    st.session_state.setdefault(generation_key, 0)
+    uploader_key = f"ui_candidate_design_uploader_{st.session_state[generation_key]}"
+    st.file_uploader(
+        "Choose candidate design files",
         type=["v", "sv", "vh", "svh"],
         accept_multiple_files=True,
-        key=f"{key}_uploader",
-        help=help_text,
+        key=uploader_key,
+        help="Choose one or more Verilog/SystemVerilog files for a future candidate comparison.",
+        on_change=_store_upload_group,
+        args=("candidate_design_sources", uploader_key, "candidate_design_source_errors"),
     )
-    try:
-        sources = uploaded_files_to_sources(uploaded)
-    except UploadValidationError as exc:
-        st.session_state[key] = ()
-        st.session_state[f"{key}_errors"] = exc.errors
-    else:
-        st.session_state[key] = sources
-        st.session_state[f"{key}_errors"] = ()
-    return st.session_state[key]
+    st.session_state.setdefault("candidate_design_sources", ())
+    st.session_state.setdefault("candidate_design_source_errors", ())
+    return st.session_state["candidate_design_sources"]
 
 
 def _update_progress(status, stage: str) -> None:
@@ -172,6 +236,7 @@ def _render_sidebar() -> str:
 
         design_sources = st.session_state.get("design_sources", ())
         testbench_sources = st.session_state.get("testbench_sources", ())
+        candidate_sources = st.session_state.get("candidate_design_sources", ())
         st.markdown('<div class="sidebar-section-label">PROJECT FILES</div>', unsafe_allow_html=True)
         st.markdown('<div class="file-group-title">Design sources</div>', unsafe_allow_html=True)
         if design_sources:
@@ -183,6 +248,16 @@ def _render_sidebar() -> str:
                 )
         else:
             st.markdown('<div class="file-empty">No design files</div>', unsafe_allow_html=True)
+        st.markdown('<div class="file-group-title file-group-spaced">Candidate design</div>', unsafe_allow_html=True)
+        if candidate_sources:
+            for source in candidate_sources:
+                st.markdown(
+                    f'<div class="file-row"><span class="file-type file-type-muted">{escape(source.filename.rsplit(".", 1)[-1].upper())}</span>'
+                    f'<code>{escape(source.filename)}</code></div>',
+                    unsafe_allow_html=True,
+                )
+        else:
+            st.markdown('<div class="file-empty">No candidate files</div>', unsafe_allow_html=True)
         st.markdown('<div class="file-group-title file-group-spaced">Testbench & support</div>', unsafe_allow_html=True)
         if testbench_sources:
             for source in testbench_sources:
@@ -239,9 +314,17 @@ def _render_workspace() -> tuple[tuple[SourceFile, ...], tuple[SourceFile, ...],
                 "Choose RTL design files",
                 key="design_sources",
                 help_text="Choose one or more .v, .sv, .vh, or .svh design files.",
+                preserve_on_navigation=True,
             )
             render_upload_errors(st.session_state["design_sources_errors"])
             render_source_summary("Selected design files", design_sources)
+            if design_sources:
+                st.button(
+                    "Clear baseline sources",
+                    key="ui_clear_baseline_sources",
+                    on_click=_clear_upload_group,
+                    args=("design_sources",),
+                )
         with testbench_col:
             st.markdown('<div class="upload-kind"><span class="upload-kind-badge upload-kind-bench">TB</span>'
                         '<span><strong>Testbench & support</strong><small>Testbenches, helpers, and includes</small></span></div>',
@@ -268,6 +351,27 @@ def _render_workspace() -> tuple[tuple[SourceFile, ...], tuple[SourceFile, ...],
                 "Run verification", type="primary", key="workspace_verify",
                 disabled=not design_sources or not testbench_sources or bool(group_errors), use_container_width=True,
             )
+
+    with st.container(border=True):
+        st.markdown('<div class="composer-title">Candidate design input</div>', unsafe_allow_html=True)
+        st.markdown(
+            '<div class="composer-subtitle">Keep a proposed design separate from the original baseline. This input step does not compile or simulate candidate files.</div>',
+            unsafe_allow_html=True,
+        )
+        baseline_col, candidate_col = st.columns(2, gap="medium")
+        with baseline_col:
+            render_source_summary("Original workspace sources · baseline", design_sources)
+        with candidate_col:
+            candidate_sources = _read_candidate_upload_group()
+            render_upload_errors(st.session_state["candidate_design_source_errors"])
+            render_source_summary("Candidate design sources", candidate_sources)
+            if candidate_sources:
+                st.button(
+                    "Clear candidate sources",
+                    key="ui_clear_candidate_sources",
+                    on_click=_clear_upload_group,
+                    args=("candidate_design_sources", "candidate_design_source_errors"),
+                )
 
     if design_sources:
         with st.expander("Preview uploaded design source"):
@@ -842,6 +946,8 @@ def main() -> None:
     st.session_state.setdefault("testbench_sources", ())
     st.session_state.setdefault("design_sources_errors", ())
     st.session_state.setdefault("testbench_sources_errors", ())
+    st.session_state.setdefault("candidate_design_sources", ())
+    st.session_state.setdefault("candidate_design_source_errors", ())
     page = _render_sidebar()
 
     compile_clicked, verify_clicked = _render_header(page)
