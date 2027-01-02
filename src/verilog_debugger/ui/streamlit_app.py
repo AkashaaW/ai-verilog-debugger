@@ -382,6 +382,48 @@ def _candidate_reverification_snapshot():
     )
 
 
+def _candidate_reverification_stale_categories(previous, current) -> tuple[str, ...]:
+    """Name the input groups that differ between saved and current report snapshots."""
+    labels = (
+        (0, "Baseline design sources"),
+        (1, "Candidate design sources"),
+    )
+    changed = [label for index, label in labels if previous[index] != current[index]]
+    if previous[2:4] != current[2:4]:
+        changed.append("Selected verification cases")
+    if previous[4] != current[4]:
+        changed.append("AI expectation approval decisions")
+
+    def testbench_inputs(verification_snapshot):
+        if not isinstance(verification_snapshot, tuple) or len(verification_snapshot) != 6:
+            return verification_snapshot
+        # The first field is the baseline design and is reported separately.
+        return verification_snapshot[1:]
+
+    uploaded_result_exists = previous[7] is not None or current[7] is not None
+    uploaded_inputs_changed = (
+        testbench_inputs(previous[5]) != testbench_inputs(current[5])
+        or testbench_inputs(previous[6]) != testbench_inputs(current[6])
+    )
+    uploaded_freshness_changed = (
+        previous[5] is not None
+        and current[5] is not None
+        and (
+            testbench_inputs(previous[5]) == testbench_inputs(previous[6])
+        )
+        != (
+            testbench_inputs(current[5]) == testbench_inputs(current[6])
+        )
+    )
+    if uploaded_result_exists and (
+        uploaded_inputs_changed
+        or uploaded_freshness_changed
+        or previous[7] != current[7]
+    ):
+        changed.append("Uploaded testbench inputs or freshness")
+    return tuple(changed)
+
+
 def _sync_candidate_reverification_state():
     """Initialize isolated state and discard reports/errors for old inputs."""
     st.session_state.setdefault("ui_candidate_reverify_selected_case_ids", ())
@@ -389,6 +431,7 @@ def _sync_candidate_reverification_state():
     st.session_state.setdefault("ui_candidate_reverify_expectation_approval_decisions", {})
     st.session_state.setdefault("ui_candidate_reverify_report", None)
     st.session_state.setdefault("ui_candidate_reverify_report_snapshot", None)
+    st.session_state.setdefault("ui_candidate_reverify_stale_notice", ())
     st.session_state.setdefault("ui_candidate_reverify_error", None)
 
     eligible = _candidate_reverification_eligible_cases()
@@ -439,6 +482,12 @@ def _sync_candidate_reverification_state():
     report = st.session_state.get("ui_candidate_reverify_report")
     report_snapshot = st.session_state.get("ui_candidate_reverify_report_snapshot")
     if report is not None and report_snapshot != snapshot:
+        if isinstance(report_snapshot, tuple) and isinstance(snapshot, tuple):
+            stale_categories = _candidate_reverification_stale_categories(
+                report_snapshot, snapshot
+            )
+            if stale_categories:
+                st.session_state["ui_candidate_reverify_stale_notice"] = stale_categories
         st.session_state["ui_candidate_reverify_report"] = None
         st.session_state["ui_candidate_reverify_report_snapshot"] = None
     error_state = st.session_state.get("ui_candidate_reverify_error")
@@ -626,6 +675,7 @@ def _render_candidate_reverification_controls() -> None:
         else:
             st.session_state["ui_candidate_reverify_report"] = report
             st.session_state["ui_candidate_reverify_report_snapshot"] = fresh_snapshot
+            st.session_state["ui_candidate_reverify_stale_notice"] = ()
             st.session_state["ui_candidate_reverify_error"] = None
 
     report = st.session_state.get("ui_candidate_reverify_report")
@@ -656,15 +706,40 @@ def _render_candidate_reverification_controls() -> None:
             )
             title = f"{comparison.case_id} · {comparison.kind.value.replace('_', ' ').title()}"
             with st.expander(title):
-                st.markdown(f"**Baseline:** `{baseline_outcome}` → **Candidate:** `{candidate_outcome}`")
-                st.caption(comparison.reason)
-                for label, result in (("Baseline evidence", comparison.baseline), ("Candidate evidence", comparison.candidate)):
-                    with st.expander(label):
+                st.markdown(f"**Classification:** `{comparison.kind.value.upper()}`")
+                st.markdown(f"**Comparison reason:** {comparison.reason}")
+                if comparison.kind is ComparisonKind.UNCHANGED:
+                    st.info(
+                        "UNCHANGED means both designs have the same verification outcome category. "
+                        "Compiler diagnostics, simulation logs, and other tool evidence may still differ."
+                    )
+                elif comparison.kind is ComparisonKind.NOT_EVALUABLE:
+                    st.info(
+                        "This comparison could not be evaluated from the available verification outcomes. "
+                        "The reason above describes the missing or inconclusive evidence."
+                    )
+
+                baseline_column, candidate_column = st.columns(2)
+                for column, label, outcome, result in (
+                    (baseline_column, "Baseline design", baseline_outcome, comparison.baseline),
+                    (candidate_column, "Candidate design", candidate_outcome, comparison.candidate),
+                ):
+                    with column:
+                        st.markdown(f"#### {label}")
+                        st.markdown(f"**Verification outcome:** `{outcome.replace('_', ' ').title()}`")
                         if result is None:
-                            st.info("No result is available for this side of the comparison.")
+                            st.warning("Verification result unavailable; no pass or fail outcome is available.")
+                            st.info("Compiler evidence unavailable.")
+                            st.info("Simulation evidence unavailable.")
                         else:
-                            _render_case_result(result)
+                            _render_case_result(result, show_unavailable_evidence=True)
     elif report is None:
+        stale_categories = st.session_state.get("ui_candidate_reverify_stale_notice", ())
+        if stale_categories:
+            st.warning(
+                "The previous comparison is stale because these inputs changed: "
+                f"{', '.join(stale_categories)}. Run candidate re-verification again to create a current comparison."
+            )
         if not st.session_state.get("design_sources", ()):
             st.info("Add baseline design sources before a comparison can be created.")
         elif not st.session_state.get("candidate_design_sources", ()):
@@ -677,9 +752,11 @@ def _render_candidate_reverification_controls() -> None:
         st.error(f"{category.replace('_', ' ').title()}: {message}")
 
 
-def _render_case_result(result) -> None:
+def _render_case_result(result, *, show_unavailable_evidence: bool = False) -> None:
     """Show outcome and retain the underlying tool evidence in one place."""
-    if result.outcome is CaseOutcome.EXPECTATIONS_SATISFIED:
+    if result.outcome is None:
+        st.warning("Verification outcome unavailable; no pass or fail outcome is available.")
+    elif result.outcome is CaseOutcome.EXPECTATIONS_SATISFIED:
         st.success("Verification passed: the simulation completed and user-provided expectations matched.")
     elif result.outcome is CaseOutcome.COMPLETED_WITHOUT_EXPECTATIONS:
         st.warning("Simulation completed. Verification is not assessed because no expected output was supplied.")
@@ -689,16 +766,20 @@ def _render_case_result(result) -> None:
         st.error("Compilation failed; simulation was not attempted.")
     elif result.outcome is CaseOutcome.SIMULATION_FAILED:
         st.error("Simulation failed or could not start. Compilation status is reported separately.")
-    else:
+    elif result.outcome is CaseOutcome.INVALID_CASE:
         st.error("The verification inputs were invalid.")
 
     if result.compilation is not None:
         with st.expander("Compilation evidence", expanded=result.outcome is CaseOutcome.COMPILE_FAILED):
             render_compilation_result(result.compilation)
+    elif show_unavailable_evidence:
+        st.info("Compiler evidence unavailable.")
     if result.simulation is not None:
         with st.expander("Simulation evidence", expanded=True):
             render_simulation_result(result.simulation)
             render_waveforms(result.waveforms, result.waveform_errors)
+    elif show_unavailable_evidence:
+        st.info("Simulation evidence unavailable.")
     if result.diagnostics is not None:
         with st.expander("Diagnostic report"):
             render_diagnostic_report(result.diagnostics)
