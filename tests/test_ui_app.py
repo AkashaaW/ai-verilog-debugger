@@ -17,7 +17,10 @@ from verilog_debugger.engines.compilation import CompilationResult, CompilationS
 from verilog_debugger.engines.simulation import SimulationResult, SimulationStatus
 from verilog_debugger.ui import controller
 from verilog_debugger.ui.controller import AIControllerError
-from verilog_debugger.ui.streamlit_app import _comparison_summary_counts
+from verilog_debugger.ui.streamlit_app import (
+    _candidate_reverification_stale_categories,
+    _comparison_summary_counts,
+)
 from verilog_debugger.verification.models import (
     CaseOrigin,
     CaseOutcome,
@@ -1353,6 +1356,7 @@ def test_reverification_calls_controller_with_only_selected_cases_and_explicit_a
         app.run()
 
     assert calls == []
+    app.session_state["ui_candidate_reverify_stale_notice"] = ("Candidate design sources",)
     next(item for item in app.button if item.key == "ui_candidate_reverify_run").click()
     app.run()
 
@@ -1364,6 +1368,7 @@ def test_reverification_calls_controller_with_only_selected_cases_and_explicit_a
     assert selected_cases[0].expected.origin is ExpectationOrigin.AI_PROPOSED
     assert approved_ids == (("first",) if approve_expectations else ())
     assert app.session_state["ui_candidate_reverify_report"] is report
+    assert app.session_state["ui_candidate_reverify_stale_notice"] == ()
     assert (
         app.session_state["ui_candidate_reverify_report_snapshot"]
         == app.session_state["ui_candidate_reverify_current_snapshot"]
@@ -1687,5 +1692,421 @@ def test_comparison_summary_metrics_render_expected_counts():
         "Regressions": "1",
         "Not evaluable": "2",
     }
-    assert any("unavailable" in item.value for item in app.markdown)
+    assert any(
+        "unavailable" in item.value.lower()
+        for collection in (app.markdown, app.info, app.warning)
+        for item in collection
+    )
+    assert not app.exception
+
+
+def test_comparison_details_render_labelled_evidence_and_backend_classifications():
+    app = AppTest.from_file(str(APP_PATH), default_timeout=15).run()
+    baseline_sources = (SourceFile("dut.v", "module dut; endmodule"),)
+    candidate_sources = (SourceFile("dut.v", "module dut; wire changed; endmodule"),)
+    app.session_state["design_sources"] = baseline_sources
+    app.session_state["candidate_design_sources"] = candidate_sources
+    app.run()
+
+    def case_result(case_id, outcome, *, compilation=None, simulation=None):
+        case = VerificationCase(
+            case_id,
+            case_id,
+            (SourceFile(f"{case_id}.v", "module tb; endmodule"),),
+            "tb",
+        )
+        return CaseResult(case, outcome, compilation, simulation)
+
+    baseline_compile = CompilationResult(
+        CompilationStatus.FAILED,
+        (),
+        "tb",
+        None,
+        ("iverilog",),
+        returncode=1,
+        stderr="BASELINE_COMPILER_DIAGNOSTIC",
+    )
+    candidate_compile = CompilationResult(
+        CompilationStatus.SUCCEEDED,
+        (),
+        "tb",
+        None,
+        ("iverilog",),
+        returncode=0,
+        stdout="CANDIDATE_COMPILER_OUTPUT",
+    )
+    baseline_simulation = SimulationResult(
+        SimulationStatus.SUCCEEDED,
+        Path("baseline.vvp"),
+        ("vvp", "baseline.vvp"),
+        returncode=0,
+        stdout="BASELINE_SIMULATION_OUTPUT",
+    )
+    candidate_simulation = SimulationResult(
+        SimulationStatus.FAILED,
+        Path("candidate.vvp"),
+        ("vvp", "candidate.vvp"),
+        returncode=1,
+        stderr="CANDIDATE_SIMULATION_DIAGNOSTIC",
+    )
+    comparisons = (
+        CaseComparison(
+            "unchanged", ComparisonKind.UNCHANGED,
+            case_result("unchanged", CaseOutcome.EXPECTATIONS_SATISFIED,
+                        compilation=baseline_compile, simulation=baseline_simulation),
+            case_result("unchanged", CaseOutcome.EXPECTATIONS_SATISFIED,
+                        compilation=candidate_compile, simulation=candidate_simulation),
+            "Backend reason: outcomes match.",
+        ),
+        CaseComparison(
+            "improved", ComparisonKind.IMPROVEMENT,
+            case_result("improved", CaseOutcome.COMPILE_FAILED, compilation=baseline_compile),
+            case_result("improved", CaseOutcome.EXPECTATIONS_SATISFIED,
+                        compilation=candidate_compile, simulation=baseline_simulation),
+            "Backend reason: candidate satisfied expectations.",
+        ),
+        CaseComparison(
+            "regressed", ComparisonKind.REGRESSION,
+            case_result("regressed", CaseOutcome.EXPECTATIONS_SATISFIED,
+                        compilation=baseline_compile, simulation=baseline_simulation),
+            case_result("regressed", CaseOutcome.SIMULATION_FAILED,
+                        compilation=candidate_compile, simulation=candidate_simulation),
+            "Backend reason: candidate did not satisfy expectations.",
+        ),
+        CaseComparison(
+            "not-evaluable", ComparisonKind.NOT_EVALUABLE,
+            None,
+            case_result("not-evaluable", CaseOutcome.COMPLETED_WITHOUT_EXPECTATIONS),
+            "Backend reason: a result is missing.",
+        ),
+    )
+    report = ReverificationReport(
+        VerificationRun(baseline_sources, ()),
+        VerificationRun(candidate_sources, ()),
+        comparisons,
+    )
+    snapshot = app.session_state["ui_candidate_reverify_current_snapshot"]
+    app.session_state["ui_candidate_reverify_report"] = report
+    app.session_state["ui_candidate_reverify_report_snapshot"] = snapshot
+    app.run()
+
+    markdown = "\n".join(item.value for item in app.markdown)
+    visible_text = "\n".join(
+        item.value
+        for collection in (app.markdown, app.caption, app.info, app.warning, app.success, app.error, app.code)
+        for item in collection
+    )
+    for classification in ("UNCHANGED", "IMPROVEMENT", "REGRESSION", "NOT_EVALUABLE"):
+        assert f"`{classification}`" in markdown
+    for reason in (
+        "Backend reason: outcomes match.",
+        "Backend reason: candidate satisfied expectations.",
+        "Backend reason: candidate did not satisfy expectations.",
+        "Backend reason: a result is missing.",
+    ):
+        assert reason in markdown
+    assert "Baseline design" in markdown
+    assert "Candidate design" in markdown
+    assert "same verification outcome category" in visible_text
+    assert "logs, and other tool evidence may still differ" in visible_text
+    assert "BASELINE_COMPILER_DIAGNOSTIC" in visible_text
+    assert "BASELINE_SIMULATION_OUTPUT" in visible_text
+    assert "CANDIDATE_COMPILER_OUTPUT" in visible_text
+    assert "CANDIDATE_SIMULATION_DIAGNOSTIC" in visible_text
+    assert "Compiler evidence unavailable." in visible_text
+    assert "Simulation evidence unavailable." in visible_text
+    assert "Verification result unavailable" in visible_text
+    assert "This comparison could not be evaluated" in visible_text
+
+    def rendered_block_text(block):
+        values = []
+        value = getattr(block, "value", None)
+        if isinstance(value, str):
+            values.append(value)
+        children = getattr(block, "children", {})
+        if isinstance(children, dict):
+            for child in children.values():
+                values.extend(rendered_block_text(child))
+        return values
+
+    comparison_column_text = [
+        "\n".join(rendered_block_text(column)) for column in app.columns
+    ]
+    baseline_panel = next(
+        text for text in comparison_column_text if "#### Baseline design" in text
+    )
+    candidate_panel = next(
+        text for text in comparison_column_text if "#### Candidate design" in text
+    )
+    assert "BASELINE_COMPILER_DIAGNOSTIC" in baseline_panel
+    assert "BASELINE_SIMULATION_OUTPUT" in baseline_panel
+    assert "CANDIDATE_COMPILER_OUTPUT" in candidate_panel
+    assert "CANDIDATE_SIMULATION_DIAGNOSTIC" in candidate_panel
+    assert "CANDIDATE_COMPILER_OUTPUT" not in baseline_panel
+    assert "CANDIDATE_SIMULATION_DIAGNOSTIC" not in baseline_panel
+    assert "BASELINE_COMPILER_DIAGNOSTIC" not in candidate_panel
+    assert "BASELINE_SIMULATION_OUTPUT" not in candidate_panel
+    assert not app.exception
+
+
+@pytest.mark.parametrize(
+    ("snapshot_index", "expected_category"),
+    [
+        (0, "Baseline design sources"),
+        (1, "Candidate design sources"),
+        (2, "Selected verification cases"),
+        (3, "Selected verification cases"),
+        (4, "AI expectation approval decisions"),
+        (5, "Uploaded testbench inputs or freshness"),
+        (6, "Uploaded testbench inputs or freshness"),
+        (7, "Uploaded testbench inputs or freshness"),
+    ],
+)
+def test_reverification_stale_categories_identify_each_snapshot_group(
+    snapshot_index, expected_category
+):
+    verification = (
+        (("dut.v", "module dut; endmodule"),),
+        (("tb.v", "module tb; endmodule"),),
+        "tb", 30.0, (), (),
+    )
+    previous = (
+        "baseline", "candidate", ("case",), ("fingerprint",), ("approval",),
+        verification, verification, "uploaded-result-id",
+    )
+    current = list(previous)
+    current[snapshot_index] = ("changed",)
+
+    assert _candidate_reverification_stale_categories(previous, tuple(current)) == (
+        expected_category,
+    )
+
+
+def test_baseline_only_change_without_uploaded_result_has_no_testbench_category():
+    verification = ("baseline-source", ("tb.v",), "tb", 30.0, (), ())
+    previous = ("baseline-source", "candidate", (), (), (), None, verification, None)
+    current = ("new-baseline", "candidate", (), (), (), None,
+               ("new-baseline", ("tb.v",), "tb", 30.0, (), ()), None)
+
+    assert _candidate_reverification_stale_categories(previous, current) == (
+        "Baseline design sources",
+    )
+
+
+def test_uploaded_testbench_input_and_freshness_changes_require_existing_result():
+    saved = ("baseline", ("tb.v",), "tb", 30.0, (), ())
+    current = ("baseline", ("tb.v",), "tb", 30.0, (), ())
+    previous = ("baseline", "candidate", (), (), (), saved, current, "result-1")
+    changed_inputs = ("baseline", ("tb2.v",), "tb", 30.0, (), ())
+    input_change = ("baseline", "candidate", (), (), (), saved, changed_inputs, "result-1")
+    changed_freshness = ("baseline", "candidate", (), (), (), None, current, "result-1")
+
+    assert _candidate_reverification_stale_categories(previous, input_change) == (
+        "Uploaded testbench inputs or freshness",
+    )
+    assert _candidate_reverification_stale_categories(previous, changed_freshness) == (
+        "Uploaded testbench inputs or freshness",
+    )
+
+
+def test_reverification_stale_categories_report_multiple_simultaneous_changes():
+    previous = ("baseline", "candidate", ("case",), ("fingerprint",), ("approval",),
+                ("saved verification",), ("current verification",), "uploaded result")
+    current = ("new baseline", "candidate", ("other case",), ("fingerprint",),
+               ("approval changed",), ("saved verification",), ("current verification",),
+               "uploaded result")
+
+    assert _candidate_reverification_stale_categories(previous, current) == (
+        "Baseline design sources",
+        "Selected verification cases",
+        "AI expectation approval decisions",
+    )
+
+
+def test_reverification_unchanged_report_has_no_stale_notice():
+    app = AppTest.from_file(str(APP_PATH), default_timeout=15).run()
+    app.session_state["design_sources"] = (SourceFile("dut.v", "module dut; endmodule"),)
+    app.session_state["candidate_design_sources"] = (
+        SourceFile("dut.v", "module dut; wire candidate; endmodule"),
+    )
+    app.run()
+    report = ReverificationReport(VerificationRun((), ()), VerificationRun((), ()), ())
+    app.session_state["ui_candidate_reverify_report"] = report
+    app.session_state["ui_candidate_reverify_report_snapshot"] = (
+        app.session_state["ui_candidate_reverify_current_snapshot"]
+    )
+    app.run()
+
+    assert app.session_state["ui_candidate_reverify_report"] is report
+    assert app.session_state["ui_candidate_reverify_stale_notice"] == ()
+    assert not any("previous comparison is stale" in item.value.lower() for item in app.warning)
+    assert not app.exception
+
+
+def test_reverification_stale_notice_preserves_reasons_and_hides_old_report():
+    app = AppTest.from_file(str(APP_PATH), default_timeout=15).run()
+    app.session_state["design_sources"] = (SourceFile("dut.v", "module dut; endmodule"),)
+    app.session_state["candidate_design_sources"] = (
+        SourceFile("dut.v", "module dut; wire candidate; endmodule"),
+    )
+    app.run()
+    stale_report = ReverificationReport(
+        VerificationRun((), ()),
+        VerificationRun((), ()),
+        (CaseComparison("old-case", ComparisonKind.UNCHANGED, None, None, "old evidence"),),
+    )
+    app.session_state["ui_candidate_reverify_report"] = stale_report
+    app.session_state["ui_candidate_reverify_report_snapshot"] = (
+        app.session_state["ui_candidate_reverify_current_snapshot"]
+    )
+    app.run()
+    app.session_state["candidate_design_sources"] = (
+        SourceFile("dut.v", "module dut; reg candidate; endmodule"),
+    )
+    app.run()
+
+    assert app.session_state["ui_candidate_reverify_report"] is None
+    assert app.session_state["ui_candidate_reverify_report_snapshot"] is None
+    assert app.session_state["ui_candidate_reverify_stale_notice"] == (
+        "Candidate design sources",
+    )
+    rendered_text = [
+        item.value
+        for collection in (app.warning, app.caption, app.markdown, app.info)
+        for item in collection
+    ]
+    assert any(
+        "Candidate design sources" in text
+        and "run candidate re-verification again" in text.lower()
+        for text in rendered_text
+    )
+    assert not any("old-case" in item.label for item in app.expander)
+    assert not app.exception
+
+
+def _seed_current_comparison_with_visible_evidence(app):
+    baseline_result = _comparison_result("old-case", CaseOutcome.EXPECTATIONS_SATISFIED)
+    candidate_result = _comparison_result("old-case", CaseOutcome.SIMULATION_FAILED)
+    report = ReverificationReport(
+        VerificationRun(app.session_state["design_sources"], (baseline_result,)),
+        VerificationRun(app.session_state["candidate_design_sources"], (candidate_result,)),
+        (
+            CaseComparison(
+                "old-case", ComparisonKind.REGRESSION, baseline_result,
+                candidate_result, "old comparison evidence",
+            ),
+        ),
+    )
+    app.session_state["ui_candidate_reverify_report"] = report
+    app.session_state["ui_candidate_reverify_report_snapshot"] = (
+        app.session_state["ui_candidate_reverify_current_snapshot"]
+    )
+    app.run()
+    assert any("old-case" in item.label for item in app.expander)
+    return report
+
+
+@pytest.mark.parametrize(
+    ("changed_category", "expected_notice"),
+    [
+        ("baseline", "Baseline design sources"),
+        ("candidate", "Candidate design sources"),
+        ("selected_case", "Selected verification cases"),
+        ("approval", "AI expectation approval decisions"),
+        ("uploaded_testbench", "Uploaded testbench inputs or freshness"),
+    ],
+)
+def test_stale_comparison_warning_covers_each_input_category(
+    changed_category, expected_notice
+):
+    app = AppTest.from_file(str(APP_PATH), default_timeout=15).run()
+    baseline = (SourceFile("dut.v", "module dut; endmodule"),)
+    candidate = (SourceFile("dut.v", "module dut; wire candidate; endmodule"),)
+    app.session_state["design_sources"] = baseline
+    app.session_state["candidate_design_sources"] = candidate
+
+    if changed_category in {"selected_case", "approval"}:
+        case = _reverify_case("selected-for-stale")
+        _seed_reverification_proposals(app, (case,), design=baseline)
+        app.session_state["ui_candidate_reverify_selected_case_ids"] = ()
+    elif changed_category == "uploaded_testbench":
+        testbench = (SourceFile("tb.v", "module tb; initial $finish; endmodule"),)
+        app.session_state["testbench_sources"] = testbench
+        app.session_state["testbench_top_module"] = "tb"
+        app.session_state["verification_timeout"] = 30.0
+        app.session_state["verification_use_expectations"] = False
+        app.session_state["ui_verification_snapshot"] = (
+            baseline, testbench, "tb", 30.0, (), ()
+        )
+        uploaded_case = VerificationCase("uploaded", "Uploaded testbench", testbench, "tb")
+        app.session_state["ui_case_result"] = CaseResult(
+            uploaded_case, CaseOutcome.COMPLETED_WITHOUT_EXPECTATIONS
+        )
+
+    app.run()
+    if changed_category in {"selected_case", "approval"}:
+        _select_candidate_reverify_case(app, "selected-for-stale")
+        if changed_category == "approval":
+            approval = next(
+                item for item in app.checkbox
+                if item.key == "ui_candidate_reverify_approve_0_selected-for-stale"
+            )
+            approval.set_value(True)
+            app.run()
+
+    report = _seed_current_comparison_with_visible_evidence(app)
+    if changed_category == "baseline":
+        app.session_state["design_sources"] = (
+            SourceFile("dut.v", "module dut; reg baseline_change; endmodule"),
+        )
+    elif changed_category == "candidate":
+        app.session_state["candidate_design_sources"] = (
+            SourceFile("dut.v", "module dut; reg candidate_change; endmodule"),
+        )
+    elif changed_category == "selected_case":
+        selection = next(
+            item for item in app.checkbox
+            if item.key == "ui_candidate_reverify_select_0_selected-for-stale"
+        )
+        selection.set_value(False)
+    elif changed_category == "approval":
+        approval = next(
+            item for item in app.checkbox
+            if item.key == "ui_candidate_reverify_approve_0_selected-for-stale"
+        )
+        approval.set_value(False)
+    else:
+        app.session_state["testbench_sources"] = (
+            SourceFile("tb.v", "module tb; initial begin #1; $finish; end endmodule"),
+        )
+    app.run()
+
+    assert app.session_state["ui_candidate_reverify_report"] is None
+    assert app.session_state["ui_candidate_reverify_report_snapshot"] is None
+    assert expected_notice in app.session_state["ui_candidate_reverify_stale_notice"]
+    assert not any("old-case" in item.label for item in app.expander)
+    rendered_text = [
+        item.value
+        for collection in (app.warning, app.caption, app.markdown, app.info)
+        for item in collection
+    ]
+    assert any(
+        expected_notice in text
+        and "run candidate re-verification again" in text.lower()
+        for text in rendered_text
+    )
+    assert not any("old comparison evidence" in text.lower() for text in rendered_text)
+
+    app.run()
+    persisted_text = [
+        item.value
+        for collection in (app.warning, app.caption, app.markdown, app.info)
+        for item in collection
+    ]
+    assert any(expected_notice in text for text in persisted_text)
+    assert app.session_state["ui_candidate_reverify_report"] is None
+    assert not any("old-case" in item.label for item in app.expander)
+    assert app.session_state["ui_candidate_reverify_report"] is None
+    assert app.session_state["ui_candidate_reverify_stale_notice"]
+    assert report is not None
     assert not app.exception
