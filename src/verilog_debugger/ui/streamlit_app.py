@@ -15,6 +15,7 @@ from verilog_debugger.ui.controller import (
     execute_test_proposals,
     explain_diagnostics,
     generate_testbench_proposal,
+    reverify_candidate_design,
     uploaded_files_to_sources,
     validate_upload_groups,
     verify_uploaded_sources,
@@ -32,7 +33,69 @@ from verilog_debugger.ui.rendering import (
     render_waveforms,
 )
 from verilog_debugger.ui.theme import APP_CSS
-from verilog_debugger.verification.models import CaseOutcome, ExpectationOrigin, SourceFile
+from verilog_debugger.verification.models import (
+    CaseOrigin,
+    CaseOutcome,
+    CaseResult,
+    ComparisonKind,
+    ExpectationOrigin,
+    SourceFile,
+    VerificationCase,
+)
+
+
+def _comparison_summary_counts(comparisons):
+    """Summarize comparison records without treating unavailable outcomes as passes."""
+    failed_outcomes = {
+        CaseOutcome.COMPILE_FAILED,
+        CaseOutcome.SIMULATION_FAILED,
+        CaseOutcome.EXPECTATIONS_FAILED,
+    }
+    counts = {
+        "unchanged_passing": 0,
+        "unchanged_failing": 0,
+        "improvement": 0,
+        "regression": 0,
+        "not_evaluable": 0,
+    }
+    for comparison in comparisons:
+        baseline = comparison.baseline
+        candidate = comparison.candidate
+        if baseline is None or candidate is None:
+            counts["not_evaluable"] += 1
+            continue
+        baseline_outcome = getattr(baseline, "outcome", None)
+        candidate_outcome = getattr(candidate, "outcome", None)
+        if baseline_outcome is None or candidate_outcome is None:
+            counts["not_evaluable"] += 1
+        elif comparison.kind is ComparisonKind.NOT_EVALUABLE:
+            counts["not_evaluable"] += 1
+        elif comparison.kind is ComparisonKind.UNCHANGED:
+            if (
+                baseline_outcome is CaseOutcome.EXPECTATIONS_SATISFIED
+                and candidate_outcome is CaseOutcome.EXPECTATIONS_SATISFIED
+            ):
+                counts["unchanged_passing"] += 1
+            elif baseline_outcome is candidate_outcome and baseline_outcome in failed_outcomes:
+                counts["unchanged_failing"] += 1
+            else:
+                counts["not_evaluable"] += 1
+        elif (
+            comparison.kind is ComparisonKind.IMPROVEMENT
+            and baseline_outcome in failed_outcomes
+            and candidate_outcome is CaseOutcome.EXPECTATIONS_SATISFIED
+        ):
+            counts["improvement"] += 1
+        elif (
+            comparison.kind is ComparisonKind.REGRESSION
+            and baseline_outcome is CaseOutcome.EXPECTATIONS_SATISFIED
+            and candidate_outcome in failed_outcomes
+        ):
+            counts["regression"] += 1
+        else:
+            counts["not_evaluable"] += 1
+    return counts
+from verilog_debugger.verification.validation import validate_case
 
 
 _NAV_ITEMS = (
@@ -177,6 +240,441 @@ def _current_verification_snapshot():
         expected_lines,
         expected_markers,
     )
+
+
+def _candidate_reverification_case_fingerprint(case):
+    """Return immutable case inputs relevant to a candidate re-verification."""
+    expected = case.expected
+    return (
+        case.case_id,
+        case.name,
+        tuple((source.filename, source.content) for source in case.testbench_sources),
+        case.top_module,
+        case.origin.value,
+        None if expected is None else (
+            expected.origin.value,
+            tuple(expected.lines),
+            tuple(expected.markers),
+        ),
+        case.timeout_seconds,
+    )
+
+
+def _candidate_reverification_eligible_cases():
+    """Return current proposals and the latest current, valid uploaded case.
+
+    Entries are ``(source_kind, case, identity)`` triples. Every case is checked
+    before it can enter this collection, and all entries with duplicate IDs are
+    removed so a later selection cannot be ambiguous.
+    """
+    def is_valid_case(case):
+        try:
+            return (
+                isinstance(case.case_id, str)
+                and bool(case.case_id.strip())
+                and not validate_case(case)
+                and not validate_upload_groups(design_sources, case.testbench_sources)
+                and not validate_upload_groups(candidate_sources, case.testbench_sources)
+            )
+        except Exception:
+            return False
+
+    design_sources = tuple(st.session_state.get("design_sources", ()))
+    candidate_sources = tuple(st.session_state.get("candidate_design_sources", ()))
+    current_generation_snapshot = (
+        design_sources,
+        st.session_state.get("ui_ai_test_context", ""),
+    )
+    entries = []
+    proposals = tuple(st.session_state.get("ui_ai_test_proposals", ()))
+    proposal_snapshots = tuple(st.session_state.get("ui_ai_test_proposal_snapshots", ()))
+    for proposal_index, (proposal, proposal_snapshot) in enumerate(
+        zip(proposals, proposal_snapshots)
+    ):
+        case = getattr(proposal, "case", None)
+        if (
+            proposal_snapshot == current_generation_snapshot
+            and isinstance(case, VerificationCase)
+            and isinstance(case.origin, CaseOrigin)
+            and (
+                case.expected is None
+                or isinstance(case.expected.origin, ExpectationOrigin)
+            )
+            and is_valid_case(case)
+        ):
+            entries.append(("ai_proposal", case, proposal_index))
+
+    uploaded_result = st.session_state.get("ui_case_result")
+    saved_verification_snapshot = st.session_state.get("ui_verification_snapshot")
+    current_verification_snapshot = _current_verification_snapshot()
+    if (
+        isinstance(uploaded_result, CaseResult)
+        and uploaded_result.outcome is not CaseOutcome.INVALID_CASE
+        and saved_verification_snapshot is not None
+        and saved_verification_snapshot == current_verification_snapshot
+        and isinstance(uploaded_result.case.origin, CaseOrigin)
+        and (
+            uploaded_result.case.expected is None
+            or isinstance(uploaded_result.case.expected.origin, ExpectationOrigin)
+        )
+        and is_valid_case(uploaded_result.case)
+    ):
+        entries.append(("uploaded_testbench", uploaded_result.case, None))
+
+    counts = {}
+    for _, case, _ in entries:
+        counts[case.case_id] = counts.get(case.case_id, 0) + 1
+    duplicate_ids = tuple(sorted(case_id for case_id, count in counts.items() if count > 1))
+    st.session_state["ui_candidate_reverify_duplicate_case_ids"] = duplicate_ids
+    return tuple(entry for entry in entries if entry[1].case_id not in duplicate_ids)
+
+
+def _candidate_reverification_snapshot():
+    """Build a content-based snapshot of current re-verification decisions."""
+    eligible = _candidate_reverification_eligible_cases()
+    eligible_by_id = {case.case_id: (kind, case, identity) for kind, case, identity in eligible}
+    selected_ids = tuple(st.session_state.get("ui_candidate_reverify_selected_case_ids", ()))
+    selected = tuple(
+        (
+            case_id,
+            eligible_by_id[case_id][0],
+            eligible_by_id[case_id][2],
+            _candidate_reverification_case_fingerprint(eligible_by_id[case_id][1]),
+        )
+        for case_id in selected_ids
+        if case_id in eligible_by_id
+    )
+    decisions = st.session_state.get("ui_candidate_reverify_expectation_approval_decisions", {})
+    if not isinstance(decisions, dict):
+        decisions = {}
+
+    def is_explicitly_approved(case_id, case, identity):
+        decision = decisions.get(case_id)
+        return (
+            isinstance(decision, dict)
+            and decision.get("proposal_index") == identity
+            and decision.get("case_fingerprint")
+            == _candidate_reverification_case_fingerprint(case)
+            and decision.get("approved") is True
+        )
+
+    selected_decisions = tuple(
+        (
+            case_id,
+            is_explicitly_approved(
+                case_id, eligible_by_id[case_id][1], eligible_by_id[case_id][2]
+            ),
+        )
+        for case_id, _, _, _ in selected
+        if eligible_by_id[case_id][1].expected is not None
+        and eligible_by_id[case_id][1].expected.origin is ExpectationOrigin.AI_PROPOSED
+    )
+    uploaded_result = st.session_state.get("ui_case_result")
+    return (
+        tuple((source.filename, source.content) for source in st.session_state.get("design_sources", ())),
+        tuple((source.filename, source.content) for source in st.session_state.get("candidate_design_sources", ())),
+        selected_ids,
+        selected,
+        selected_decisions,
+        st.session_state.get("ui_verification_snapshot"),
+        _current_verification_snapshot(),
+        id(uploaded_result) if isinstance(uploaded_result, CaseResult) else None,
+    )
+
+
+def _sync_candidate_reverification_state():
+    """Initialize isolated state and discard reports/errors for old inputs."""
+    st.session_state.setdefault("ui_candidate_reverify_selected_case_ids", ())
+    st.session_state.setdefault("ui_candidate_reverify_selection_snapshot", None)
+    st.session_state.setdefault("ui_candidate_reverify_expectation_approval_decisions", {})
+    st.session_state.setdefault("ui_candidate_reverify_report", None)
+    st.session_state.setdefault("ui_candidate_reverify_report_snapshot", None)
+    st.session_state.setdefault("ui_candidate_reverify_error", None)
+
+    eligible = _candidate_reverification_eligible_cases()
+    decisions = st.session_state["ui_candidate_reverify_expectation_approval_decisions"]
+    if not isinstance(decisions, dict):
+        decisions = {}
+    else:
+        decisions = dict(decisions)
+    for source_kind, case, identity in eligible:
+        if (
+            source_kind == "ai_proposal"
+            and isinstance(case, VerificationCase)
+            and isinstance(case.case_id, str)
+            and case.expected is not None
+            and case.expected.origin is ExpectationOrigin.AI_PROPOSED
+        ):
+            fingerprint = _candidate_reverification_case_fingerprint(case)
+            current_decision = decisions.get(case.case_id)
+            if (
+                not isinstance(current_decision, dict)
+                or current_decision.get("proposal_index") != identity
+                or current_decision.get("case_fingerprint") != fingerprint
+            ):
+                decisions[case.case_id] = {
+                    "proposal_index": identity,
+                    "case_fingerprint": fingerprint,
+                    "approved": False,
+                }
+    st.session_state["ui_candidate_reverify_expectation_approval_decisions"] = decisions
+
+    eligible = _candidate_reverification_eligible_cases()
+    eligible_ids = tuple(case.case_id for _, case, _ in eligible)
+    selected_ids = tuple(
+        case_id
+        for case_id in st.session_state["ui_candidate_reverify_selected_case_ids"]
+        if case_id in eligible_ids
+    )
+    st.session_state["ui_candidate_reverify_selected_case_ids"] = selected_ids
+    snapshot = _candidate_reverification_snapshot()
+    selection_snapshot = st.session_state.get("ui_candidate_reverify_selection_snapshot")
+    if selection_snapshot is None:
+        if selected_ids:
+            st.session_state["ui_candidate_reverify_selection_snapshot"] = snapshot
+    elif selection_snapshot != snapshot:
+        st.session_state["ui_candidate_reverify_selected_case_ids"] = ()
+        st.session_state["ui_candidate_reverify_selection_snapshot"] = None
+        snapshot = _candidate_reverification_snapshot()
+    report = st.session_state.get("ui_candidate_reverify_report")
+    report_snapshot = st.session_state.get("ui_candidate_reverify_report_snapshot")
+    if report is not None and report_snapshot != snapshot:
+        st.session_state["ui_candidate_reverify_report"] = None
+        st.session_state["ui_candidate_reverify_report_snapshot"] = None
+    error_state = st.session_state.get("ui_candidate_reverify_error")
+    if (
+        isinstance(error_state, tuple)
+        and len(error_state) >= 1
+        and error_state[0] != snapshot
+    ):
+        st.session_state["ui_candidate_reverify_error"] = None
+    st.session_state["ui_candidate_reverify_current_snapshot"] = snapshot
+    st.session_state["ui_candidate_reverify_eligible_case_ids"] = tuple(
+        case.case_id for _, case, _ in eligible
+    )
+
+
+def _on_candidate_reverify_selection_changed(case_id: str, widget_key: str) -> None:
+    """Persist a user case-selection decision independently of widget lifetime."""
+    selected = list(st.session_state.get("ui_candidate_reverify_selected_case_ids", ()))
+    if st.session_state.get(widget_key, False):
+        if case_id not in selected:
+            selected.append(case_id)
+    else:
+        selected = [selected_id for selected_id in selected if selected_id != case_id]
+    st.session_state["ui_candidate_reverify_selected_case_ids"] = tuple(selected)
+    st.session_state["ui_candidate_reverify_selection_snapshot"] = (
+        _candidate_reverification_snapshot()
+    )
+
+
+def _on_candidate_reverify_expectation_changed(
+    case_id: str,
+    case_fingerprint: tuple,
+    proposal_index: int,
+    widget_key: str,
+) -> None:
+    """Persist explicit expectation approval against one proposal identity."""
+    decisions = dict(
+        st.session_state.get("ui_candidate_reverify_expectation_approval_decisions", {})
+    )
+    decisions[case_id] = {
+        "proposal_index": proposal_index,
+        "case_fingerprint": case_fingerprint,
+        "approved": bool(st.session_state.get(widget_key, False)),
+    }
+    st.session_state["ui_candidate_reverify_expectation_approval_decisions"] = decisions
+    st.session_state["ui_candidate_reverify_selection_snapshot"] = (
+        _candidate_reverification_snapshot()
+    )
+
+
+def _render_candidate_reverification_controls() -> None:
+    """Render only the selection and explicit execution controls for Issue 16."""
+    st.markdown(
+        '<div class="composer-title">Candidate design re-verification</div>',
+        unsafe_allow_html=True,
+    )
+    st.caption(
+        "Select current test cases to run against both the original baseline and candidate design. "
+        "AI-proposed expectations remain advisory unless you explicitly approve them here."
+    )
+
+    eligible = _candidate_reverification_eligible_cases()
+    eligible_ids = tuple(case.case_id for _, case, _ in eligible)
+    selected_ids = tuple(st.session_state.get("ui_candidate_reverify_selected_case_ids", ()))
+    decisions = st.session_state.get("ui_candidate_reverify_expectation_approval_decisions", {})
+    for source_kind, case, identity in eligible:
+        source_label = "AI proposal" if source_kind == "ai_proposal" else "Uploaded testbench"
+        select_key = f"ui_candidate_reverify_select_{identity}_{case.case_id}"
+        st.session_state[select_key] = case.case_id in selected_ids
+        st.checkbox(
+            f"{case.name} ({source_label}) · {case.case_id}",
+            key=select_key,
+            on_change=_on_candidate_reverify_selection_changed,
+            args=(case.case_id, select_key),
+        )
+
+        if (
+            source_kind == "ai_proposal"
+            and case.expected is not None
+            and case.expected.origin is ExpectationOrigin.AI_PROPOSED
+        ):
+            fingerprint = _candidate_reverification_case_fingerprint(case)
+            decision = decisions.get(case.case_id, {}) if isinstance(decisions, dict) else {}
+            is_approved = (
+                isinstance(decision, dict)
+                and decision.get("proposal_index") == identity
+                and decision.get("case_fingerprint") == fingerprint
+                and decision.get("approved") is True
+            )
+            approval_key = f"ui_candidate_reverify_approve_{identity}_{case.case_id}"
+            st.session_state[approval_key] = is_approved
+            st.checkbox(
+                f"Explicitly approve proposed expectations for {case.name}",
+                key=approval_key,
+                on_change=_on_candidate_reverify_expectation_changed,
+                args=(case.case_id, fingerprint, identity, approval_key),
+            )
+
+    if not eligible:
+        st.info("No current, valid verification cases are available for re-verification.")
+    baseline_sources = tuple(st.session_state.get("design_sources", ()))
+    candidate_sources = tuple(st.session_state.get("candidate_design_sources", ()))
+    if not baseline_sources:
+        st.info("Add baseline design sources in Workspace before re-verification.")
+    if not candidate_sources:
+        st.info("Add candidate design sources above before re-verification.")
+
+    current_snapshot = _candidate_reverification_snapshot()
+    selection_snapshot = st.session_state.get("ui_candidate_reverify_selection_snapshot")
+    selected_cases = tuple(
+        case for _, case, _ in eligible if case.case_id in selected_ids
+    )
+    selection_is_current = bool(selected_ids) and selection_snapshot == current_snapshot
+    can_run = (
+        bool(baseline_sources)
+        and bool(candidate_sources)
+        and bool(selected_cases)
+        and len(selected_ids) == len(set(selected_ids))
+        and all(case_id in eligible_ids for case_id in selected_ids)
+        and selection_is_current
+    )
+    if selected_ids and not selection_is_current:
+        st.warning("The selected cases or design inputs changed. Review the current selections before running again.")
+
+    if st.button(
+        "Re-verify selected cases",
+        key="ui_candidate_reverify_run",
+        type="primary",
+        disabled=not can_run,
+    ):
+        fresh_snapshot = _candidate_reverification_snapshot()
+        current_eligible = _candidate_reverification_eligible_cases()
+        current_by_id = {case.case_id: case for _, case, _ in current_eligible}
+        current_selected = tuple(current_by_id[case_id] for case_id in selected_ids if case_id in current_by_id)
+        if (
+            fresh_snapshot != selection_snapshot
+            or len(current_selected) != len(selected_ids)
+            or len(selected_ids) != len(set(selected_ids))
+        ):
+            st.session_state["ui_candidate_reverify_error"] = (
+                fresh_snapshot,
+                "stale_or_invalid_selection",
+                "The selected cases or inputs are no longer current. Review the available cases and try again.",
+            )
+            return
+
+        approved_ids = tuple(
+            case.case_id
+            for _, case, identity in current_eligible
+            if case.case_id in selected_ids
+            and case.expected is not None
+            and case.expected.origin is ExpectationOrigin.AI_PROPOSED
+            and isinstance(decisions, dict)
+            and isinstance(decisions.get(case.case_id), dict)
+            and decisions[case.case_id].get("proposal_index") == identity
+            and decisions[case.case_id].get("case_fingerprint")
+            == _candidate_reverification_case_fingerprint(case)
+            and decisions[case.case_id].get("approved") is True
+        )
+        st.session_state["ui_candidate_reverify_error"] = None
+        try:
+            with st.spinner("Re-verifying selected cases against baseline and candidate designs..."):
+                report = reverify_candidate_design(
+                    baseline_sources,
+                    candidate_sources,
+                    current_selected,
+                    approved_expectation_case_ids=approved_ids,
+                )
+        except AIControllerError as exc:
+            st.session_state["ui_candidate_reverify_report"] = None
+            st.session_state["ui_candidate_reverify_report_snapshot"] = None
+            st.session_state["ui_candidate_reverify_error"] = (
+                fresh_snapshot,
+                exc.category,
+                str(exc),
+            )
+        except Exception:
+            st.session_state["ui_candidate_reverify_report"] = None
+            st.session_state["ui_candidate_reverify_report_snapshot"] = None
+            st.session_state["ui_candidate_reverify_error"] = (
+                fresh_snapshot,
+                "verification_failure",
+                "Candidate re-verification could not complete. Review the inputs and tool availability, then try again.",
+            )
+        else:
+            st.session_state["ui_candidate_reverify_report"] = report
+            st.session_state["ui_candidate_reverify_report_snapshot"] = fresh_snapshot
+            st.session_state["ui_candidate_reverify_error"] = None
+
+    report = st.session_state.get("ui_candidate_reverify_report")
+    report_snapshot = st.session_state.get("ui_candidate_reverify_report_snapshot")
+    if report is not None and report_snapshot == _candidate_reverification_snapshot():
+        comparisons = tuple(report.comparisons)
+        counts = _comparison_summary_counts(comparisons)
+        st.markdown('<div class="section-heading section-heading-spaced">Baseline vs candidate</div>', unsafe_allow_html=True)
+        st.caption("Counts use the existing comparison classification and actual baseline/candidate outcomes. Unchanged counts include only explicit pass-to-pass or fail-to-fail results.")
+        metric_columns = st.columns(5)
+        metric_columns[0].metric("Unchanged passing", counts["unchanged_passing"])
+        metric_columns[1].metric("Unchanged failing", counts["unchanged_failing"])
+        metric_columns[2].metric("Improvements", counts["improvement"])
+        metric_columns[3].metric("Regressions", counts["regression"])
+        metric_columns[4].metric("Not evaluable", counts["not_evaluable"])
+        for comparison in comparisons:
+            baseline_outcome = (
+                comparison.baseline.outcome.value
+                if comparison.baseline is not None
+                and comparison.baseline.outcome is not None
+                else "unavailable"
+            )
+            candidate_outcome = (
+                comparison.candidate.outcome.value
+                if comparison.candidate is not None
+                and comparison.candidate.outcome is not None
+                else "unavailable"
+            )
+            title = f"{comparison.case_id} · {comparison.kind.value.replace('_', ' ').title()}"
+            with st.expander(title):
+                st.markdown(f"**Baseline:** `{baseline_outcome}` → **Candidate:** `{candidate_outcome}`")
+                st.caption(comparison.reason)
+                for label, result in (("Baseline evidence", comparison.baseline), ("Candidate evidence", comparison.candidate)):
+                    with st.expander(label):
+                        if result is None:
+                            st.info("No result is available for this side of the comparison.")
+                        else:
+                            _render_case_result(result)
+    elif report is None:
+        if not st.session_state.get("design_sources", ()):
+            st.info("Add baseline design sources before a comparison can be created.")
+        elif not st.session_state.get("candidate_design_sources", ()):
+            st.info("Add candidate design sources and run re-verification to see a comparison.")
+        else:
+            st.info("No current comparison is available. Select eligible cases and run candidate re-verification first.")
+    error_state = st.session_state.get("ui_candidate_reverify_error")
+    if error_state is not None and error_state[0] == _candidate_reverification_snapshot():
+        _, category, message = error_state
+        st.error(f"{category.replace('_', ' ').title()}: {message}")
 
 
 def _render_case_result(result) -> None:
@@ -355,7 +853,7 @@ def _render_workspace() -> tuple[tuple[SourceFile, ...], tuple[SourceFile, ...],
     with st.container(border=True):
         st.markdown('<div class="composer-title">Candidate design input</div>', unsafe_allow_html=True)
         st.markdown(
-            '<div class="composer-subtitle">Keep a proposed design separate from the original baseline. This input step does not compile or simulate candidate files.</div>',
+            '<div class="composer-subtitle">Keep candidate sources separate from the original baseline. Re-verification runs only after the explicit action below.</div>',
             unsafe_allow_html=True,
         )
         baseline_col, candidate_col = st.columns(2, gap="medium")
@@ -372,6 +870,9 @@ def _render_workspace() -> tuple[tuple[SourceFile, ...], tuple[SourceFile, ...],
                     on_click=_clear_upload_group,
                     args=("candidate_design_sources", "candidate_design_source_errors"),
                 )
+
+    with st.container(border=True):
+        _render_candidate_reverification_controls()
 
     if design_sources:
         with st.expander("Preview uploaded design source"):
@@ -948,6 +1449,7 @@ def main() -> None:
     st.session_state.setdefault("testbench_sources_errors", ())
     st.session_state.setdefault("candidate_design_sources", ())
     st.session_state.setdefault("candidate_design_source_errors", ())
+    _sync_candidate_reverification_state()
     page = _render_sidebar()
 
     compile_clicked, verify_clicked = _render_header(page)
@@ -967,6 +1469,7 @@ def main() -> None:
     elif page == "AI Assistant":
         _render_ai_assistant()
 
+    _sync_candidate_reverification_state()
     if compile_clicked:
         _render_compilation_action(design_sources, group_errors)
         latest_compilation = st.session_state.get("ui_compilation_result")
@@ -979,6 +1482,7 @@ def main() -> None:
         if latest_case_result is not None:
             st.markdown('<div class="section-heading section-heading-spaced">Verification result</div>', unsafe_allow_html=True)
             _render_case_result(latest_case_result)
+        _sync_candidate_reverification_state()
 
     st.markdown('<div class="footer-note">Local-first workflow · Icarus Verilog + VVP · evidence-based verification</div>', unsafe_allow_html=True)
 

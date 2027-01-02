@@ -17,13 +17,17 @@ from verilog_debugger.engines.compilation import CompilationResult, CompilationS
 from verilog_debugger.engines.simulation import SimulationResult, SimulationStatus
 from verilog_debugger.ui import controller
 from verilog_debugger.ui.controller import AIControllerError
+from verilog_debugger.ui.streamlit_app import _comparison_summary_counts
 from verilog_debugger.verification.models import (
     CaseOrigin,
     CaseOutcome,
+    CaseComparison,
     CaseResult,
+    ComparisonKind,
     ExpectationOrigin,
     ExpectedOutcome,
     SourceFile,
+    ReverificationReport,
     VerificationCase,
     VerificationRun,
 )
@@ -1077,4 +1081,611 @@ def test_candidate_sources_persist_across_page_navigation():
     app.run()
     assert app.session_state["candidate_design_sources"] == ()
     assert any("No candidate files" in item.value for item in app.markdown)
+    assert not app.exception
+
+
+def _reverify_case(case_id="generated-case", *, expected=True):
+    expected_outcome = (
+        ExpectedOutcome(ExpectationOrigin.AI_PROPOSED, markers=("DONE",))
+        if expected else None
+    )
+    return VerificationCase(
+        case_id,
+        f"Case {case_id}",
+        (SourceFile(f"{case_id}.tb.v", "module tb; initial $finish; endmodule"),),
+        "tb",
+        origin=CaseOrigin.AI_PROPOSED,
+        expected=expected_outcome,
+    )
+
+
+def _seed_reverification_proposals(app, cases, *, design=None, snapshots=None):
+    design = design or (SourceFile("dut.v", "module dut; endmodule"),)
+    cases = tuple(cases)
+    app.session_state["design_sources"] = design
+    app.session_state["candidate_design_sources"] = (
+        SourceFile("dut.v", "module dut; wire candidate; endmodule"),
+    )
+    app.session_state["ui_ai_test_context"] = ""
+    app.session_state["ui_ai_test_proposals"] = tuple(
+        GeneratedTestProposal(case, "Check behavior.", (), "Timing may vary.")
+        for case in cases
+    )
+    app.session_state["ui_ai_test_proposal_snapshots"] = snapshots or tuple(
+        (design, "") for _ in cases
+    )
+
+
+def test_reverification_eligibility_includes_current_and_excludes_stale_proposals():
+    app = AppTest.from_file(str(APP_PATH), default_timeout=15).run()
+    design = (SourceFile("dut.v", "module dut; endmodule"),)
+    current = _reverify_case("current")
+    stale = _reverify_case("stale")
+    _seed_reverification_proposals(
+        app,
+        (current, stale),
+        design=design,
+        snapshots=((design, ""), ((SourceFile("dut.v", "old"),), "")),
+    )
+    app.run()
+
+    assert app.session_state["ui_candidate_reverify_eligible_case_ids"] == ("current",)
+    assert app.session_state["ui_candidate_reverify_selected_case_ids"] == ()
+    decisions = app.session_state["ui_candidate_reverify_expectation_approval_decisions"]
+    assert decisions["current"]["approved"] is False
+    assert "stale" not in decisions
+    assert not app.exception
+
+
+@pytest.mark.parametrize(
+    ("outcome", "snapshot_matches", "eligible"),
+    [
+        (CaseOutcome.COMPLETED_WITHOUT_EXPECTATIONS, True, True),
+        (CaseOutcome.COMPLETED_WITHOUT_EXPECTATIONS, False, False),
+        (CaseOutcome.INVALID_CASE, True, False),
+    ],
+)
+def test_reverification_eligibility_checks_latest_uploaded_testbench_case(
+    outcome, snapshot_matches, eligible
+):
+    app = AppTest.from_file(str(APP_PATH), default_timeout=15).run()
+    design = (SourceFile("dut.v", "module dut; endmodule"),)
+    testbench = (SourceFile("tb.v", "module tb; initial $finish; endmodule"),)
+    case = VerificationCase("uploaded-case", "Uploaded testbench", testbench, "tb")
+    app.session_state["design_sources"] = design
+    app.session_state["testbench_sources"] = testbench
+    app.session_state["testbench_top_module"] = "tb"
+    app.session_state["verification_timeout"] = 30.0
+    app.session_state["verification_use_expectations"] = False
+    app.session_state["ui_case_result"] = CaseResult(case, outcome)
+    current_verification_snapshot = (design, testbench, "tb", 30.0, (), ())
+    app.session_state["ui_verification_snapshot"] = (
+        current_verification_snapshot if snapshot_matches else (design, (), "tb", 30.0, (), ())
+    )
+    app.session_state["ui_candidate_reverify_selected_case_ids"] = ("uploaded-case",)
+    _open_ai_page(app)
+
+    expected_ids = ("uploaded-case",) if eligible else ()
+    assert app.session_state["ui_candidate_reverify_eligible_case_ids"] == expected_ids
+    assert app.session_state["ui_candidate_reverify_selected_case_ids"] == expected_ids
+    assert not app.exception
+
+
+def test_reverification_eligibility_excludes_all_cases_with_duplicate_ids():
+    app = AppTest.from_file(str(APP_PATH), default_timeout=15).run()
+    design = (SourceFile("dut.v", "module dut; endmodule"),)
+    proposal_case = _reverify_case("same-id")
+    _seed_reverification_proposals(app, (proposal_case,), design=design)
+    testbench = (SourceFile("tb.v", "module tb; initial $finish; endmodule"),)
+    uploaded_case = VerificationCase("same-id", "Uploaded testbench", testbench, "tb")
+    app.session_state["testbench_sources"] = testbench
+    app.session_state["testbench_top_module"] = "tb"
+    app.session_state["verification_timeout"] = 30.0
+    app.session_state["verification_use_expectations"] = False
+    app.session_state["ui_case_result"] = CaseResult(
+        uploaded_case, CaseOutcome.COMPLETED_WITHOUT_EXPECTATIONS
+    )
+    app.session_state["ui_verification_snapshot"] = (design, testbench, "tb", 30.0, (), ())
+    app.session_state["ui_candidate_reverify_selected_case_ids"] = ("same-id",)
+    _open_ai_page(app)
+
+    assert app.session_state["ui_candidate_reverify_eligible_case_ids"] == ()
+    assert app.session_state["ui_candidate_reverify_selected_case_ids"] == ()
+    assert app.session_state["ui_candidate_reverify_duplicate_case_ids"] == ("same-id",)
+    assert not app.exception
+
+
+def test_reverification_eligibility_excludes_case_with_design_testbench_filename_collision():
+    app = AppTest.from_file(str(APP_PATH), default_timeout=15).run()
+    design = (SourceFile("dut.v", "module dut; endmodule"),)
+    case = VerificationCase(
+        "colliding-case",
+        "Colliding filenames",
+        (SourceFile("dut.v", "module tb; endmodule"),),
+        "tb",
+        origin=CaseOrigin.AI_PROPOSED,
+    )
+    _seed_reverification_proposals(app, (case,), design=design)
+    _open_ai_page(app)
+
+    assert app.session_state["ui_candidate_reverify_eligible_case_ids"] == ()
+    assert not app.exception
+
+
+@pytest.mark.parametrize("changed_source", ["baseline", "candidate"])
+def test_reverification_snapshot_tracks_baseline_and_candidate_contents(changed_source):
+    app = AppTest.from_file(str(APP_PATH), default_timeout=15).run()
+    case = _reverify_case()
+    design = (SourceFile("dut.v", "module dut; endmodule"),)
+    _seed_reverification_proposals(app, (case,), design=design)
+    app.session_state["ui_candidate_reverify_selected_case_ids"] = (case.case_id,)
+    app.run()
+    before = app.session_state["ui_candidate_reverify_current_snapshot"]
+
+    if changed_source == "baseline":
+        app.session_state["design_sources"] = (SourceFile("dut.v", "module dut; reg q; endmodule"),)
+    else:
+        app.session_state["candidate_design_sources"] = (
+            SourceFile("dut.v", "module dut; reg q; endmodule"),
+        )
+    app.run()
+
+    after = app.session_state["ui_candidate_reverify_current_snapshot"]
+    assert after != before
+    if changed_source == "baseline":
+        assert app.session_state["ui_candidate_reverify_selected_case_ids"] == ()
+        assert app.session_state["ui_candidate_reverify_eligible_case_ids"] == ()
+    assert not app.exception
+
+
+def test_reverification_snapshot_tracks_selection_and_approval_decision_changes():
+    app = AppTest.from_file(str(APP_PATH), default_timeout=15).run()
+    cases = (_reverify_case("first"), _reverify_case("second"))
+    _seed_reverification_proposals(app, cases)
+    app.session_state["ui_candidate_reverify_selected_case_ids"] = ("first",)
+    app.run()
+    before = app.session_state["ui_candidate_reverify_current_snapshot"]
+    decisions = dict(app.session_state["ui_candidate_reverify_expectation_approval_decisions"])
+    decisions["first"] = {
+        **decisions["first"],
+        "approved": True,
+    }
+    app.session_state["ui_candidate_reverify_expectation_approval_decisions"] = decisions
+    app.session_state["ui_candidate_reverify_selected_case_ids"] = ("first", "second")
+    app.run()
+
+    after = app.session_state["ui_candidate_reverify_current_snapshot"]
+    assert after != before
+    approvals = app.session_state["ui_candidate_reverify_expectation_approval_decisions"]
+    assert approvals["first"]["approved"] is True
+    assert approvals["second"]["approved"] is False
+    assert not app.exception
+
+
+def test_reverification_report_is_invalidated_when_inputs_change():
+    app = AppTest.from_file(str(APP_PATH), default_timeout=15).run()
+    case = _reverify_case()
+    _seed_reverification_proposals(app, (case,))
+    app.session_state["ui_candidate_reverify_selected_case_ids"] = (case.case_id,)
+    app.run()
+    snapshot = app.session_state["ui_candidate_reverify_current_snapshot"]
+    report = object()
+    app.session_state["ui_candidate_reverify_report"] = report
+    app.session_state["ui_candidate_reverify_report_snapshot"] = snapshot
+    app.run()
+    assert app.session_state["ui_candidate_reverify_report"] is report
+
+    app.session_state["candidate_design_sources"] = (
+        SourceFile("dut.v", "module dut; wire next_state; endmodule"),
+    )
+    app.run()
+
+    assert app.session_state["ui_candidate_reverify_report"] is None
+    assert app.session_state["ui_candidate_reverify_report_snapshot"] is None
+    assert not app.exception
+
+
+def test_reverification_state_is_isolated_from_ai_and_uploaded_verification_state():
+    app = AppTest.from_file(str(APP_PATH), default_timeout=15).run()
+    analysis = _sample_analysis()
+    uploaded_case = VerificationCase(
+        "uploaded-case", "Uploaded testbench", (SourceFile("tb.v", "module tb; endmodule"),), "tb"
+    )
+    case_result = CaseResult(uploaded_case, CaseOutcome.COMPLETED_WITHOUT_EXPECTATIONS)
+    prior_ai_run = VerificationRun((), ())
+    app.session_state["ui_ai_analysis"] = analysis
+    app.session_state["ui_ai_test_run"] = prior_ai_run
+    app.session_state["ui_case_result"] = case_result
+    app.session_state["design_sources"] = (SourceFile("dut.v", "module dut; endmodule"),)
+    app.session_state["testbench_sources"] = uploaded_case.testbench_sources
+    app.session_state["testbench_top_module"] = "tb"
+    app.session_state["verification_timeout"] = 30.0
+    app.session_state["verification_use_expectations"] = False
+    app.session_state["ui_verification_snapshot"] = (
+        app.session_state["design_sources"],
+        uploaded_case.testbench_sources,
+        "tb",
+        30.0,
+        (),
+        (),
+    )
+    _open_ai_page(app)
+
+    assert app.session_state["ui_ai_analysis"] is analysis
+    assert app.session_state["ui_ai_test_run"] is prior_ai_run
+    assert app.session_state["ui_case_result"] is case_result
+    assert app.session_state["ui_candidate_reverify_eligible_case_ids"] == ("uploaded-case",)
+    assert not app.exception
+
+
+def _select_candidate_reverify_case(app, case_id, *, proposal_index=0):
+    widget_key = f"ui_candidate_reverify_select_{proposal_index}_{case_id}"
+    next(item for item in app.checkbox if item.key == widget_key).set_value(True)
+    app.run()
+
+
+@pytest.mark.parametrize("approve_expectations", [False, True])
+def test_reverification_calls_controller_with_only_selected_cases_and_explicit_approval(
+    monkeypatch, approve_expectations
+):
+    app = AppTest.from_file(str(APP_PATH), default_timeout=15).run()
+    first = _reverify_case("first")
+    second = _reverify_case("second")
+    design = (SourceFile("dut.v", "module dut; endmodule"),)
+    candidate = (SourceFile("dut.v", "module dut; wire candidate; endmodule"),)
+    _seed_reverification_proposals(app, (first, second), design=design)
+    app.session_state["candidate_design_sources"] = candidate
+    app.run()
+    calls = []
+    report = ReverificationReport(
+        VerificationRun(design, ()), VerificationRun(candidate, ()), ()
+    )
+
+    def reverify(original, proposed, cases, *, approved_expectation_case_ids):
+        calls.append((original, proposed, cases, approved_expectation_case_ids))
+        return report
+
+    monkeypatch.setattr(controller, "reverify_candidate_design", reverify)
+    _select_candidate_reverify_case(app, "first")
+    if approve_expectations:
+        approval_key = "ui_candidate_reverify_approve_0_first"
+        next(item for item in app.checkbox if item.key == approval_key).set_value(True)
+        app.run()
+
+    assert calls == []
+    next(item for item in app.button if item.key == "ui_candidate_reverify_run").click()
+    app.run()
+
+    assert len(calls) == 1
+    original, proposed, selected_cases, approved_ids = calls[0]
+    assert original == design
+    assert proposed == candidate
+    assert selected_cases == (first,)
+    assert selected_cases[0].expected.origin is ExpectationOrigin.AI_PROPOSED
+    assert approved_ids == (("first",) if approve_expectations else ())
+    assert app.session_state["ui_candidate_reverify_report"] is report
+    assert (
+        app.session_state["ui_candidate_reverify_report_snapshot"]
+        == app.session_state["ui_candidate_reverify_current_snapshot"]
+    )
+    assert app.session_state.get("ui_ai_test_run") is None
+    app.run()
+    assert len(calls) == 1
+    assert not app.exception
+
+
+def test_reverification_can_execute_latest_valid_uploaded_testbench_case(monkeypatch):
+    app = AppTest.from_file(str(APP_PATH), default_timeout=15).run()
+    baseline = (SourceFile("original.v", "module original; endmodule"),)
+    candidate = (SourceFile("candidate.v", "module candidate; endmodule"),)
+    _upload_baseline_file(app)
+    _candidate_uploader(app).set_value(
+        ("candidate.v", b"module candidate; endmodule", "text/plain")
+    )
+    app.run()
+    next(item for item in app.file_uploader if item.key.startswith("testbench_sources_uploader_")).set_value(
+        ("tb.v", b"module tb; initial $finish; endmodule", "text/plain")
+    )
+    app.run()
+    next(item for item in app.text_input if item.key == "ui_testbench_top_module_input").set_value("tb")
+    app.run()
+
+    expected = ExpectedOutcome(ExpectationOrigin.USER_PROVIDED, markers=("DONE",))
+    case = VerificationCase(
+        "uploaded-current",
+        "Uploaded current testbench",
+        (SourceFile("tb.v", "module tb; initial $finish; endmodule"),),
+        "tb",
+        expected=expected,
+    )
+    case_result = CaseResult(case, CaseOutcome.EXPECTATIONS_SATISFIED)
+    monkeypatch.setattr(controller, "verify_uploaded_sources", lambda *_args, **_kwargs: case_result)
+    next(item for item in app.button if item.key == "workspace_verify").click()
+    app.run()
+    app.run()
+
+    assert "uploaded-current" in app.session_state["ui_candidate_reverify_eligible_case_ids"]
+    calls = []
+    report = ReverificationReport(VerificationRun(baseline, ()), VerificationRun(candidate, ()), ())
+
+    def reverify(original, proposed, cases, *, approved_expectation_case_ids):
+        calls.append((original, proposed, cases, approved_expectation_case_ids))
+        return report
+
+    monkeypatch.setattr(controller, "reverify_candidate_design", reverify)
+    _select_candidate_reverify_case(app, "uploaded-current", proposal_index="None")
+    next(item for item in app.button if item.key == "ui_candidate_reverify_run").click()
+    app.run()
+
+    assert calls == [(baseline, candidate, (case,), ())]
+    assert app.session_state["ui_case_result"] is case_result
+    assert not app.exception
+
+
+@pytest.mark.parametrize("changed_input", ["baseline", "candidate"])
+def test_reverification_rejects_selection_after_snapshot_changes(monkeypatch, changed_input):
+    app = AppTest.from_file(str(APP_PATH), default_timeout=15).run()
+    case = _reverify_case("selected")
+    design = (SourceFile("dut.v", "module dut; endmodule"),)
+    _seed_reverification_proposals(app, (case,), design=design)
+    app.run()
+    calls = []
+    monkeypatch.setattr(
+        controller,
+        "reverify_candidate_design",
+        lambda *args, **kwargs: calls.append((args, kwargs)),
+    )
+    _select_candidate_reverify_case(app, "selected")
+
+    if changed_input == "baseline":
+        app.session_state["design_sources"] = (
+            SourceFile("dut.v", "module dut; reg next_state; endmodule"),
+        )
+    else:
+        app.session_state["candidate_design_sources"] = (
+            SourceFile("dut.v", "module candidate; endmodule"),
+        )
+    app.run()
+
+    assert app.session_state["ui_candidate_reverify_selected_case_ids"] == ()
+    assert next(item for item in app.button if item.key == "ui_candidate_reverify_run").disabled
+    assert calls == []
+    assert not app.exception
+
+
+@pytest.mark.parametrize(
+    ("failure", "category"),
+    [
+        (AIControllerError("invalid_input", "The selected verification inputs are invalid."), "invalid_input"),
+        (RuntimeError("private backend failure details"), "verification_failure"),
+    ],
+)
+def test_reverification_controller_failures_are_safe_and_isolated(
+    monkeypatch, failure, category
+):
+    app = AppTest.from_file(str(APP_PATH), default_timeout=15).run()
+    case = _reverify_case("failure-case", expected=False)
+    design = (SourceFile("dut.v", "module dut; endmodule"),)
+    _seed_reverification_proposals(app, (case,), design=design)
+    app.session_state["candidate_design_sources"] = (
+        SourceFile("dut.v", "module dut; wire candidate; endmodule"),
+    )
+    analysis = _sample_analysis()
+    existing_case = VerificationCase(
+        "uploaded", "Uploaded", (SourceFile("tb.v", "module tb; endmodule"),), "tb"
+    )
+    existing_case_result = CaseResult(existing_case, CaseOutcome.COMPLETED_WITHOUT_EXPECTATIONS)
+    prior_ai_run = VerificationRun((), ())
+    app.session_state["ui_ai_analysis"] = analysis
+    app.session_state["ui_ai_test_run"] = prior_ai_run
+    app.session_state["ui_case_result"] = existing_case_result
+    app.run()
+
+    def fail(*_args, **_kwargs):
+        raise failure
+
+    monkeypatch.setattr(controller, "reverify_candidate_design", fail)
+    _select_candidate_reverify_case(app, "failure-case")
+    next(item for item in app.button if item.key == "ui_candidate_reverify_run").click()
+    app.run()
+
+    error_state = app.session_state["ui_candidate_reverify_error"]
+    assert error_state[1] == category
+    assert "private backend failure details" not in error_state[2]
+    assert app.session_state["ui_candidate_reverify_report"] is None
+    assert app.session_state["ui_ai_analysis"] is analysis
+    assert app.session_state["ui_ai_test_run"] is prior_ai_run
+    assert app.session_state["ui_case_result"] is existing_case_result
+    assert any(category.replace("_", " ").title() in item.value for item in app.error)
+    assert not app.exception
+
+
+def _comparison_result(case_id, outcome):
+    case = VerificationCase(
+        case_id,
+        case_id,
+        (SourceFile(f"{case_id}.v", "module tb; endmodule"),),
+        "tb",
+    )
+    return CaseResult(case, outcome)
+
+
+@pytest.mark.parametrize(
+    ("kind", "baseline_outcome", "candidate_outcome", "expected_key"),
+    [
+        (
+            ComparisonKind.UNCHANGED,
+            CaseOutcome.EXPECTATIONS_SATISFIED,
+            CaseOutcome.EXPECTATIONS_SATISFIED,
+            "unchanged_passing",
+        ),
+        (
+            ComparisonKind.UNCHANGED,
+            CaseOutcome.EXPECTATIONS_FAILED,
+            CaseOutcome.EXPECTATIONS_FAILED,
+            "unchanged_failing",
+        ),
+        (
+            ComparisonKind.REGRESSION,
+            CaseOutcome.EXPECTATIONS_SATISFIED,
+            CaseOutcome.SIMULATION_FAILED,
+            "regression",
+        ),
+        (
+            ComparisonKind.IMPROVEMENT,
+            CaseOutcome.COMPILE_FAILED,
+            CaseOutcome.EXPECTATIONS_SATISFIED,
+            "improvement",
+        ),
+        (
+            ComparisonKind.NOT_EVALUABLE,
+            CaseOutcome.EXPECTATIONS_SATISFIED,
+            CaseOutcome.SIMULATION_FAILED,
+            "not_evaluable",
+        ),
+    ],
+)
+def test_comparison_summary_counts_use_classification_and_actual_outcomes(
+    kind, baseline_outcome, candidate_outcome, expected_key
+):
+    comparison = CaseComparison(
+        "case",
+        kind,
+        _comparison_result("case", baseline_outcome),
+        _comparison_result("case", candidate_outcome),
+        "test reason",
+    )
+
+    counts = _comparison_summary_counts((comparison,))
+
+    assert counts[expected_key] == 1
+    assert sum(counts.values()) == 1
+
+
+@pytest.mark.parametrize("missing_side", ["baseline", "candidate"])
+def test_comparison_summary_counts_missing_result_as_not_evaluable(missing_side):
+    baseline = _comparison_result("case", CaseOutcome.EXPECTATIONS_SATISFIED)
+    candidate = _comparison_result("case", CaseOutcome.EXPECTATIONS_SATISFIED)
+    comparison = CaseComparison(
+        "case",
+        ComparisonKind.UNCHANGED,
+        None if missing_side == "baseline" else baseline,
+        None if missing_side == "candidate" else candidate,
+        "missing result",
+    )
+
+    counts = _comparison_summary_counts((comparison,))
+
+    assert counts["not_evaluable"] == 1
+    assert counts["unchanged_passing"] == 0
+
+
+def test_comparison_summary_counts_missing_outcome_as_not_evaluable():
+    comparison = CaseComparison(
+        "case",
+        ComparisonKind.UNCHANGED,
+        _comparison_result("case", CaseOutcome.EXPECTATIONS_SATISFIED),
+        _comparison_result("case", None),
+        "missing outcome",
+    )
+
+    counts = _comparison_summary_counts((comparison,))
+
+    assert counts["not_evaluable"] == 1
+    assert counts["unchanged_passing"] == 0
+
+
+def test_comparison_summary_counts_aggregate_multiple_records_without_inference():
+    comparisons = (
+        CaseComparison(
+            "pp", ComparisonKind.UNCHANGED,
+            _comparison_result("pp", CaseOutcome.EXPECTATIONS_SATISFIED),
+            _comparison_result("pp", CaseOutcome.EXPECTATIONS_SATISFIED), "same pass",
+        ),
+        CaseComparison(
+            "ff", ComparisonKind.UNCHANGED,
+            _comparison_result("ff", CaseOutcome.EXPECTATIONS_FAILED),
+            _comparison_result("ff", CaseOutcome.EXPECTATIONS_FAILED), "same fail",
+        ),
+        CaseComparison(
+            "better", ComparisonKind.IMPROVEMENT,
+            _comparison_result("better", CaseOutcome.COMPILE_FAILED),
+            _comparison_result("better", CaseOutcome.EXPECTATIONS_SATISFIED), "improved",
+        ),
+        CaseComparison(
+            "worse", ComparisonKind.REGRESSION,
+            _comparison_result("worse", CaseOutcome.EXPECTATIONS_SATISFIED),
+            _comparison_result("worse", CaseOutcome.EXPECTATIONS_FAILED), "regressed",
+        ),
+        CaseComparison("unknown", ComparisonKind.NOT_EVALUABLE, None, None, "unavailable"),
+    )
+
+    counts = _comparison_summary_counts(comparisons)
+
+    assert counts == {
+        "unchanged_passing": 1,
+        "unchanged_failing": 1,
+        "improvement": 1,
+        "regression": 1,
+        "not_evaluable": 1,
+    }
+    assert sum(counts.values()) == len(comparisons)
+
+
+def test_comparison_summary_metrics_render_expected_counts():
+    app = AppTest.from_file(str(APP_PATH), default_timeout=15).run()
+    comparisons = (
+        CaseComparison(
+            "pass-pass", ComparisonKind.UNCHANGED,
+            _comparison_result("pass-pass", CaseOutcome.EXPECTATIONS_SATISFIED),
+            _comparison_result("pass-pass", CaseOutcome.EXPECTATIONS_SATISFIED), "same pass",
+        ),
+        CaseComparison(
+            "fail-fail", ComparisonKind.UNCHANGED,
+            _comparison_result("fail-fail", CaseOutcome.EXPECTATIONS_FAILED),
+            _comparison_result("fail-fail", CaseOutcome.EXPECTATIONS_FAILED), "same fail",
+        ),
+        CaseComparison(
+            "improved", ComparisonKind.IMPROVEMENT,
+            _comparison_result("improved", CaseOutcome.COMPILE_FAILED),
+            _comparison_result("improved", CaseOutcome.EXPECTATIONS_SATISFIED), "improved",
+        ),
+        CaseComparison(
+            "regressed", ComparisonKind.REGRESSION,
+            _comparison_result("regressed", CaseOutcome.EXPECTATIONS_SATISFIED),
+            _comparison_result("regressed", CaseOutcome.SIMULATION_FAILED), "regressed",
+        ),
+        CaseComparison(
+            "missing", ComparisonKind.UNCHANGED,
+            _comparison_result("missing", CaseOutcome.EXPECTATIONS_SATISFIED),
+            None, "missing result",
+        ),
+        CaseComparison(
+            "unknown", ComparisonKind.UNCHANGED,
+            _comparison_result("unknown", CaseOutcome.EXPECTATIONS_SATISFIED),
+            _comparison_result("unknown", None), "unknown outcome",
+        ),
+    )
+    report = ReverificationReport(
+        VerificationRun((), ()), VerificationRun((), ()), comparisons
+    )
+    app.session_state["design_sources"] = (SourceFile("dut.v", "module dut; endmodule"),)
+    app.session_state["candidate_design_sources"] = (
+        SourceFile("dut.v", "module dut; wire candidate; endmodule"),
+    )
+    app.run()
+    snapshot = app.session_state["ui_candidate_reverify_current_snapshot"]
+    app.session_state["ui_candidate_reverify_report"] = report
+    app.session_state["ui_candidate_reverify_report_snapshot"] = snapshot
+    app.run()
+
+    metrics = {metric.label: metric.value for metric in app.metric}
+    assert metrics == {
+        "Unchanged passing": "1",
+        "Unchanged failing": "1",
+        "Improvements": "1",
+        "Regressions": "1",
+        "Not evaluable": "2",
+    }
+    assert any("unavailable" in item.value for item in app.markdown)
     assert not app.exception
